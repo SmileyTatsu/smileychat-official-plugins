@@ -1,537 +1,337 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { createEmbedder, EmbeddingError, testEmbedding } from "./embedder";
-import type { HostFetch } from "./embedder";
-import { normalizeSettings } from "./settings";
-import { normalize } from "./vectors";
+import type { EmbeddingsEmbedOptions, EmbeddingsInfo, EmbeddingsService, ServiceHandle, ServiceHandleStatus } from "../types/smileychat-plugin-api";
+import { EmbeddingError, NO_PROVIDER_HINT, createEmbedder, describeProvider, isProviderReady, testEmbedding } from "./embedder";
+import type { ProviderStatus } from "./embedder";
 
-type ApiMode = "ok" | "auth" | "not-found" | "rate-limit-once" | "server" | "garbage" | "bad-dims" | "no-indexes";
-
-type Scenario = {
-    mode: ApiMode;
-    shuffle: boolean;
-    requests: { auth: string | null; body: { model: string; input: string[]; encoding_format: string } }[];
-    attempts: number;
+type FakeProvider = {
+    handle: ServiceHandle<EmbeddingsService>;
+    calls: Array<{ texts: string[]; options: EmbeddingsEmbedOptions }>;
+    setState(state: ServiceHandleStatus["state"], message?: string): void;
+    setInfo(info: Partial<EmbeddingsInfo>): void;
+    setError(error: unknown): void;
+    setVectors(vectors: Float32Array[]): void;
 };
 
-const scenario: Scenario = { mode: "ok", shuffle: false, requests: [], attempts: 0 };
+const INFO: EmbeddingsInfo = {
+    modelId: "local:test/model.gguf",
+    label: "Test Embedding",
+    family: "gemma",
+    dimensions: 3,
+};
 
-let server: ReturnType<typeof Bun.serve>;
-let baseUrl = "";
+/**
+ * A stand-in for the app's service handle, with the two things this plugin
+ * depends on: a status that can change, and an implementation whose `info()` can
+ * change under it.
+ */
+function fakeProvider(): FakeProvider {
+    let status: ServiceHandleStatus = { state: "ready", providerId: "smiley-local-engine" };
+    let info: EmbeddingsInfo = { ...INFO };
+    let error: unknown = null;
+    let vectors: Float32Array[] | null = null;
+    const calls: FakeProvider["calls"] = [];
 
-function embeddingFor(index: number): number[] {
-    return [1, index + 1];
-}
+    const service: EmbeddingsService = {
+        info: () => ({ ...info }),
+        async embed(texts, options) {
+            calls.push({ texts: [...texts], options });
 
-beforeAll(() => {
-    server = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        async fetch(request) {
-            const url = new URL(request.url);
-
-            if (!url.pathname.endsWith("/embeddings")) {
-                return new Response("not found", { status: 404 });
+            if (error) {
+                throw error;
             }
 
-            const body = (await request.json()) as Scenario["requests"][number]["body"];
-            scenario.requests.push({ auth: request.headers.get("authorization"), body });
-            scenario.attempts += 1;
-
-            if (scenario.mode === "auth") {
-                return Response.json({ error: { message: "invalid api key" } }, { status: 401 });
-            }
-
-            if (scenario.mode === "not-found") {
-                return new Response("no such route", { status: 404 });
-            }
-
-            if (scenario.mode === "rate-limit-once" && scenario.attempts === 1) {
-                return Response.json({ error: { message: "slow down" } }, { status: 429 });
-            }
-
-            if (scenario.mode === "server") {
-                return new Response("boom", { status: 500 });
-            }
-
-            if (scenario.mode === "garbage") {
-                return new Response("<!doctype html><html>hi</html>", { status: 200 });
-            }
-
-            if (scenario.mode === "bad-dims") {
-                return Response.json({
-                    data: [
-                        { object: "embedding", index: 0, embedding: [1, 2] },
-                        { object: "embedding", index: 1, embedding: [1, 2, 3] },
-                    ],
-                });
-            }
-
-            if (scenario.mode === "no-indexes") {
-                return Response.json({ data: [{ object: "embedding", embedding: [1, 2] }] });
-            }
-
-            const data = body.input.map((_text, index) => ({
-                object: "embedding",
-                index,
-                embedding: embeddingFor(index),
-            }));
-
-            // The real API promises no ordering; the client must use `index`.
-            return Response.json({ object: "list", data: scenario.shuffle ? data.reverse() : data });
+            return vectors ?? texts.map(() => new Float32Array([1, 0, 0]));
         },
-    });
-
-    baseUrl = `http://127.0.0.1:${server.port}/v1`;
-});
-
-afterAll(() => {
-    server.stop(true);
-});
-
-beforeEach(() => {
-    scenario.mode = "ok";
-    scenario.shuffle = false;
-    scenario.requests = [];
-    scenario.attempts = 0;
-});
-
-function apiSettings(overrides: { apiKey?: string; model?: string; prefixProfile?: string; base?: string } = {}) {
-    return normalizeSettings({
-        source: "api",
-        api: {
-            baseUrl: overrides.base ?? baseUrl,
-            model: overrides.model ?? "test-model",
-            apiKey: overrides.apiKey ?? "",
-            prefixProfile: overrides.prefixProfile ?? "none",
-        },
-    });
-}
-
-function apiEmbedder(
-    overrides: { apiKey?: string; model?: string; prefixProfile?: string; base?: string } = {},
-) {
-    const delays: number[] = [];
-    const embedder = createEmbedder(apiSettings(overrides), {
-        // Never used by the API source; the local path must not touch it either.
-        hostFetch: async () => new Response("", { status: 500 }),
-        delay: async (ms) => {
-            delays.push(ms);
-        },
-    });
-
-    return { embedder, delays };
-}
-
-async function rejection(promise: Promise<unknown>): Promise<EmbeddingError> {
-    try {
-        await promise;
-    } catch (error) {
-        expect(error).toBeInstanceOf(EmbeddingError);
-        return error as EmbeddingError;
-    }
-
-    throw new Error("expected the promise to reject");
-}
-
-describe("embedder (API source)", () => {
-    test("returns vectors in input order even when the response is shuffled", async () => {
-        scenario.shuffle = true;
-        const { embedder } = apiEmbedder();
-
-        const vectors = await embedder.embedDocuments(["a", "b", "c"]);
-
-        expect(vectors.length).toBe(3);
-        expect(Array.from(vectors[0])).toEqual(Array.from(normalize(new Float32Array([1, 1]))));
-        expect(Array.from(vectors[1])).toEqual(Array.from(normalize(new Float32Array([1, 2]))));
-        expect(Array.from(vectors[2])).toEqual(Array.from(normalize(new Float32Array([1, 3]))));
-    });
-
-    test("sends the model, the inputs and the float encoding format", async () => {
-        const { embedder } = apiEmbedder({ model: "text-embedding-3-small" });
-
-        await embedder.embedDocuments(["hello"]);
-
-        expect(scenario.requests.length).toBe(1);
-        expect(scenario.requests[0].body).toEqual({
-            model: "text-embedding-3-small",
-            input: ["hello"],
-            encoding_format: "float",
-        });
-    });
-
-    test("splits 40 inputs into batches of 16, 16 and 8", async () => {
-        const { embedder } = apiEmbedder();
-        const texts = Array.from({ length: 40 }, (_value, index) => `text ${index}`);
-
-        const vectors = await embedder.embedDocuments(texts);
-
-        expect(scenario.requests.map((request) => request.body.input.length)).toEqual([16, 16, 8]);
-        expect(vectors.length).toBe(40);
-    });
-
-    test("sends the Authorization header only when a key is set", async () => {
-        await apiEmbedder().embedder.embedDocuments(["x"]);
-        await apiEmbedder({ apiKey: "sk-test" }).embedder.embedDocuments(["x"]);
-
-        expect(scenario.requests[0].auth).toBeNull();
-        expect(scenario.requests[1].auth).toBe("Bearer sk-test");
-    });
-
-    test("applies the prefix profile to documents and queries", async () => {
-        await apiEmbedder({ prefixProfile: "gemma" }).embedder.embedDocuments(["hello"]);
-        await apiEmbedder({ prefixProfile: "qwen3" }).embedder.embedQueries(["hello"]);
-
-        expect(scenario.requests[0].body.input[0]).toBe("title: none | text: hello");
-        expect(scenario.requests[1].body.input[0]).toBe(
-            "Instruct: Given a chat message, retrieve relevant past events from the same conversation\nQuery:hello",
-        );
-    });
-
-    test("sends no prefix when the profile is none", async () => {
-        await apiEmbedder({ prefixProfile: "none" }).embedder.embedQueries(["hello"]);
-
-        expect(scenario.requests[0].body.input[0]).toBe("hello");
-    });
-
-    test("makes no request for an empty list", async () => {
-        const { embedder } = apiEmbedder();
-
-        expect(await embedder.embedDocuments([])).toEqual([]);
-        expect(scenario.attempts).toBe(0);
-    });
-
-    test("maps a rejected key to auth", async () => {
-        scenario.mode = "auth";
-        const { embedder } = apiEmbedder({ apiKey: "wrong" });
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("auth");
-        expect(error.hint).toContain("API key");
-        // A wrong key is not retried: it would fail the same way three times.
-        expect(scenario.attempts).toBe(1);
-    });
-
-    test("maps a missing endpoint to not-found", async () => {
-        scenario.mode = "not-found";
-        const { embedder } = apiEmbedder();
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("not-found");
-        expect(error.hint).toContain("/embeddings");
-    });
-
-    test("retries a 429 once and then succeeds", async () => {
-        scenario.mode = "rate-limit-once";
-        const { embedder, delays } = apiEmbedder();
-
-        const vectors = await embedder.embedDocuments(["x"]);
-
-        expect(vectors.length).toBe(1);
-        expect(scenario.attempts).toBe(2);
-        expect(delays).toEqual([400]);
-    });
-
-    test("gives up after three attempts on 5xx", async () => {
-        scenario.mode = "server";
-        const { embedder, delays } = apiEmbedder();
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("server");
-        expect(error.message).toContain("500");
-        expect(scenario.attempts).toBe(3);
-        expect(delays).toEqual([400, 800]);
-    });
-
-    test("maps a body that is not JSON to bad-response", async () => {
-        scenario.mode = "garbage";
-        const { embedder } = apiEmbedder();
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("bad-response");
-        expect(error.hint).toContain("/v1");
-    });
-
-    test("rejects vectors of different sizes", async () => {
-        scenario.mode = "bad-dims";
-        const { embedder } = apiEmbedder();
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("bad-response");
-        expect(error.message).toContain("different sizes");
-    });
-
-    test("rejects entries without a usable index", async () => {
-        scenario.mode = "no-indexes";
-        const { embedder } = apiEmbedder();
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("bad-response");
-        expect(error.message).toContain("indexes");
-    });
-
-    test("maps a refused connection to unreachable and mentions CORS", async () => {
-        const { embedder, delays } = apiEmbedder({ base: "http://127.0.0.1:1/v1" });
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("unreachable");
-        expect(error.hint).toContain("CORS");
-        // Network failures are transient, so they are retried and then reported.
-        expect(delays).toEqual([400, 800]);
-    });
-
-    test("maps an aborted signal to aborted without calling the endpoint", async () => {
-        const { embedder } = apiEmbedder();
-        const controller = new AbortController();
-        controller.abort();
-
-        const error = await rejection(embedder.embedDocuments(["x"], controller.signal));
-
-        expect(error.code).toBe("aborted");
-        expect(scenario.attempts).toBe(0);
-    });
-});
-
-type LocalCall = { path: string; body: { texts: string[] } };
-
-function localHarness(options: {
-    profile?: "default" | "strong";
-    respond?: (call: LocalCall) => Response | Promise<Response>;
-    rejectWith?: Error;
-} = {}) {
-    const calls: LocalCall[] = [];
-    const hostFetch: HostFetch = async (path, init) => {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { texts: string[] };
-        calls.push({ path, body });
-
-        if (options.rejectWith) {
-            throw options.rejectWith;
-        }
-
-        if (options.respond) {
-            return options.respond({ path, body });
-        }
-
-        return Response.json({ vectors: body.texts.map((_text, index) => [3, 4 + index]) });
     };
 
-    const settings = normalizeSettings({ source: "local", profile: options.profile ?? "default" });
+    const handle: ServiceHandle<EmbeddingsService> = {
+        capability: "embeddings",
+        status: () => status,
+        get: () => (status.state === "missing" ? undefined : service),
+        require: () => service,
+        onChange: () => () => undefined,
+    };
 
-    return { embedder: createEmbedder(settings, { hostFetch }), calls };
+    return {
+        handle,
+        calls,
+        setState(state, message) {
+            status = { state, providerId: "smiley-local-engine", ...(message ? { message } : {}) };
+        },
+        setInfo(next) {
+            info = { ...info, ...next };
+        },
+        setError(next) {
+            error = next;
+        },
+        setVectors(next) {
+            vectors = next;
+        },
+    };
 }
 
-function localErrorResponse(code: string, message: string, status = 500): Response {
-    return Response.json({ error: { code, message } }, { status });
+function make(provider: FakeProvider, qwenTask = "Find the past event") {
+    const settings = { qwenTask };
+
+    return {
+        embedder: createEmbedder({ service: provider.handle, getSettings: () => settings }),
+        settings,
+    };
 }
 
-describe("embedder (local source)", () => {
-    test("posts formatted documents to /embed and normalises the vectors", async () => {
-        const { embedder, calls } = localHarness();
+describe("createEmbedder", () => {
+    test("embeds documents and queries as different roles, with the instruction only on queries", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider, "Recall earlier events");
 
-        const vectors = await embedder.embedDocuments(["hello"]);
+        await embedder.embedDocuments(["stored chunk"]);
+        await embedder.embedQueries(["search text"]);
 
-        expect(calls).toEqual([{ path: "/embed", body: { texts: ["title: none | text: hello"] } }]);
-        expect(Array.from(vectors[0])).toEqual(Array.from(normalize(new Float32Array([3, 4]))));
+        expect(provider.calls).toHaveLength(2);
+        expect(provider.calls[0].options).toMatchObject({ role: "document" });
+        expect(provider.calls[0].options.instruction).toBeUndefined();
+        expect(provider.calls[1].options).toMatchObject({ role: "query", instruction: "Recall earlier events" });
     });
 
-    test("batches 40 texts into three /embed calls", async () => {
-        const { embedder, calls } = localHarness();
-        const texts = Array.from({ length: 40 }, (_value, index) => `t${index}`);
+    test("the instruction is read at call time, so a settings change needs no rebuild", async () => {
+        const provider = fakeProvider();
+        const { embedder, settings } = make(provider, "first");
 
-        const vectors = await embedder.embedDocuments(texts);
+        await embedder.embedQueries(["a"]);
+        settings.qwenTask = "second";
+        await embedder.embedQueries(["b"]);
 
-        expect(calls.map((call) => call.body.texts.length)).toEqual([16, 16, 8]);
-        expect(vectors.length).toBe(40);
+        expect(provider.calls[1].options.instruction).toBe("second");
     });
 
-    test("uses the harness profile's prefix profile", async () => {
-        const { embedder, calls } = localHarness();
+    test("maps the provider's info onto the model identity the index is keyed by", () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
 
-        expect(embedder.model.prefixProfile).toBe("gemma");
-        expect(embedder.model.dim).toBe(768);
-
-        await embedder.embedDocuments(["doc"]);
-        expect(calls[0].body.texts[0]).toBe("title: none | text: doc");
-    });
-
-    test("applies the Qwen3 prefixes exactly as the model card does", async () => {
-        const { embedder, calls } = localHarness({ profile: "strong" });
-
-        await embedder.embedDocuments(["doc"]);
-        await embedder.embedQueries(["q"]);
-
-        // Qwen3 wants no document prefix and no <|endoftext|>; the server adds EOS.
-        expect(calls[0].body.texts[0]).toBe("doc");
-        expect(calls[1].body.texts[0]).toBe(
-            "Instruct: Given a chat message, retrieve relevant past events from the same conversation\nQuery:q",
-        );
-    });
-
-    test("applies the Gemma query prefix", async () => {
-        const { embedder, calls } = localHarness();
-
-        await embedder.embedQueries(["q"]);
-
-        expect(calls[0].body.texts[0]).toBe("task: search result | query: q");
-    });
-
-    test("maps not-installed to the server's own message and points at Install", async () => {
-        const serverMessage =
-            "No llama.cpp build installed for cpu. Open the setup and press Install.";
-        const { embedder } = localHarness({
-            respond: () => localErrorResponse("not-installed", serverMessage, 409),
+        expect(embedder.model).toEqual({
+            id: "local:test/model.gguf",
+            dim: 3,
+            family: "gemma",
+            label: "Test Embedding",
         });
 
-        const error = await rejection(embedder.embedDocuments(["x"]));
+        provider.setInfo({ modelId: "local:other.gguf", family: "qwen3", dimensions: 768, label: "Other" });
 
-        expect(error.code).toBe("not-installed");
-        // The module knows what is missing; its message must reach the user.
-        expect(error.message).toBe(serverMessage);
-        expect(error.hint).toBe("Open Semantic Memory settings and press Install and test.");
+        expect(embedder.model).toEqual({
+            id: "local:other.gguf",
+            dim: 768,
+            family: "qwen3",
+            label: "Other",
+        });
     });
 
-    test("keeps a usable message when not-installed arrives without one", async () => {
-        const { embedder } = localHarness({ respond: () => localErrorResponse("not-installed", "") });
+    test("carries the provider's remote flag and drops it when it is not set", () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
 
-        const error = await rejection(embedder.embedDocuments(["x"]));
+        // A provider that says nothing keeps the text; only `true` claims a trip.
+        expect(embedder.model.remote).toBeUndefined();
 
-        expect(error.code).toBe("not-installed");
-        expect(error.message).toContain("installed yet");
+        provider.setInfo({ remote: true });
+
+        expect(embedder.model.remote).toBe(true);
+
+        provider.setInfo({ remote: false });
+
+        expect(embedder.model.remote).toBeUndefined();
     });
 
-    test("maps starting-failed to not-ready and keeps the server message", async () => {
-        const { embedder } = localHarness({
-            respond: () => localErrorResponse("starting-failed", "exit code 1"),
+    test("an unknown family and dimension stay absent instead of inventing values", () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setInfo({ family: undefined, dimensions: undefined });
+
+        expect(embedder.model).toEqual({ id: "local:test/model.gguf", label: "Test Embedding" });
+        expect(embedder.model.family).toBeUndefined();
+        expect(embedder.model.dim).toBeUndefined();
+        expect(embedder.status.state).toBe("ready");
+    });
+
+    test("a missing provider reports missing and never throws from model or status", () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setState("missing");
+
+        expect(embedder.status).toEqual({ state: "missing", providerId: "smiley-local-engine" });
+        expect(isProviderReady(embedder.status)).toBe(false);
+        expect(embedder.model).toEqual({ id: "" });
+        expect(describeProvider(embedder.status)).toBe("no embeddings provider");
+    });
+
+    test("a broken info() does not break the embedder", () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.handle.get = () => ({
+            info() {
+                throw new Error("provider bug");
+            },
+            embed: async () => [],
         });
 
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("not-ready");
-        expect(error.message).toContain("exit code 1");
+        expect(embedder.model).toEqual({ id: "" });
+        expect(embedder.status.state).toBe("ready");
     });
 
-    test("maps not-ready and keeps the server message", async () => {
-        const { embedder } = localHarness({
-            respond: () => localErrorResponse("not-ready", "loading weights", 503),
-        });
+    test("rejects with no-provider and the hint when nothing is registered", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
 
-        const error = await rejection(embedder.embedDocuments(["x"]));
+        provider.setState("missing");
 
-        expect(error.code).toBe("not-ready");
-        expect(error.message).toContain("loading weights");
+        const failure = await embedder.embedDocuments(["x"]).catch((error: unknown) => error);
+
+        expect(failure).toBeInstanceOf(EmbeddingError);
+        expect((failure as EmbeddingError).code).toBe("no-provider");
+        expect((failure as EmbeddingError).hint).toBe(NO_PROVIDER_HINT);
+        expect(provider.calls).toEqual([]);
     });
 
-    test("maps too-long, busy and bad-request", async () => {
-        const tooLong = await rejection(
-            localHarness({ respond: () => localErrorResponse("too-long", "context") }).embedder.embedDocuments(["x"]),
+    test("a provider that is still starting is not-ready, not no-provider", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setState("starting", "Loading embeddinggemma-2");
+
+        const failure = (await embedder.embedQueries(["x"]).catch((error: unknown) => error)) as EmbeddingError;
+
+        expect(failure.code).toBe("not-ready");
+        expect(failure.message).toContain("Loading embeddinggemma-2");
+        expect(provider.calls).toEqual([]);
+    });
+
+    test("keeps a provider error's code and hint", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setError(
+            Object.assign(new Error("The provider rejected the API key."), {
+                code: "auth",
+                hint: "Check the API key in the provider's settings.",
+            }),
         );
-        expect(tooLong.code).toBe("too-long");
-        expect(tooLong.hint).toContain("chunk size");
 
-        const busy = await rejection(
-            localHarness({ respond: () => localErrorResponse("busy", "already embedding") }).embedder.embedDocuments([
-                "x",
-            ]),
-        );
-        expect(busy.code).toBe("server");
+        const failure = (await embedder.embedDocuments(["x"]).catch((error: unknown) => error)) as EmbeddingError;
 
-        const badRequest = await rejection(
-            localHarness({ respond: () => localErrorResponse("bad-request", "texts missing") }).embedder.embedDocuments(
-                ["x"],
-            ),
-        );
-        expect(badRequest.code).toBe("bad-response");
+        expect(failure).toBeInstanceOf(EmbeddingError);
+        expect(failure.code).toBe("auth");
+        expect(failure.hint).toBe("Check the API key in the provider's settings.");
     });
 
-    test("maps an unknown error code to server", async () => {
-        const { embedder } = localHarness({
-            respond: () => localErrorResponse("weird", "no idea"),
-        });
+    test("an error with no code becomes bad-response, with a hint to look at the provider", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
 
-        const error = await rejection(embedder.embedDocuments(["x"]));
+        provider.setError(new Error("boom"));
 
-        expect(error.code).toBe("server");
-        expect(error.message).toContain("no idea");
+        const failure = (await embedder.embedDocuments(["x"]).catch((error: unknown) => error)) as EmbeddingError;
+
+        expect(failure.code).toBe("bad-response");
+        expect(failure.message).toBe("boom");
+        expect(failure.hint).toContain("Options > Plugins");
     });
 
-    test("treats a 503 from the app itself as the module not running", async () => {
-        const { embedder } = localHarness({ respond: () => new Response("plugin server failed", { status: 503 }) });
+    test("an unknown code is not passed through", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
 
-        const error = await rejection(embedder.embedDocuments(["x"]));
+        provider.setError(Object.assign(new Error("weird"), { code: "cosmic-ray" }));
 
-        expect(error.code).toBe("not-ready");
-        expect(error.hint).toContain("Approvals");
+        const failure = (await embedder.embedDocuments(["x"]).catch((error: unknown) => error)) as EmbeddingError;
+
+        expect(failure.code).toBe("bad-response");
     });
 
-    test("turns a rejected hostFetch into not-ready with the approvals hint", async () => {
-        const { embedder } = localHarness({ rejectWith: new Error("plugin server is not approved") });
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("not-ready");
-        expect(error.hint).toContain("server:process");
-        expect(error.hint).toContain("Approvals");
-    });
-
-    test("rejects a response without vectors", async () => {
-        const { embedder } = localHarness({ respond: () => Response.json({ nope: true }) });
-
-        const error = await rejection(embedder.embedDocuments(["x"]));
-
-        expect(error.code).toBe("bad-response");
-    });
-
-    test("rejects inconsistent vector dimensions from the local server", async () => {
-        const { embedder } = localHarness({ respond: () => Response.json({ vectors: [[1, 2], [1, 2, 3]] }) });
-
-        const error = await rejection(embedder.embedDocuments(["two inputs"]));
-
-        expect(error.code).toBe("bad-response");
-        expect(error.message).toContain("different sizes");
-    });
-
-    test("does not call the host for an empty list", async () => {
-        const { embedder, calls } = localHarness();
-
-        expect(await embedder.embedQueries([])).toEqual([]);
-        expect(calls.length).toBe(0);
-    });
-
-    test("maps an aborted signal to aborted without calling the host", async () => {
-        const { embedder, calls } = localHarness();
+    test("an aborted signal fails before the provider is called", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
         const controller = new AbortController();
+
         controller.abort();
 
-        const error = await rejection(embedder.embedDocuments(["x"], controller.signal));
+        const failure = (await embedder.embedDocuments(["x"], controller.signal).catch((error: unknown) => error)) as EmbeddingError;
 
-        expect(error.code).toBe("aborted");
-        expect(calls.length).toBe(0);
+        expect(failure.code).toBe("aborted");
+        expect(provider.calls).toEqual([]);
     });
-});
 
-describe("testEmbedding", () => {
-    test("reports the dimension and a latency for the probe sentence", async () => {
-        const { embedder, calls } = localHarness();
+    test("checks the vectors it gets back", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setVectors([new Float32Array([1, 0, 0])]);
+
+        // One vector for two texts: the shape surprise must be an error, not a
+        // half-built index.
+        const short = (await embedder.embedDocuments(["a", "b"]).catch((error: unknown) => error)) as EmbeddingError;
+
+        expect(short.code).toBe("bad-response");
+
+        provider.setVectors([new Float32Array([1, 0, 0]), new Float32Array([1, 0])]);
+
+        const ragged = (await embedder.embedDocuments(["a", "b"]).catch((error: unknown) => error)) as EmbeddingError;
+
+        expect(ragged.code).toBe("bad-response");
+        expect(ragged.message).toContain("different sizes");
+
+        provider.setVectors([new Float32Array([1, Number.NaN, 0])]);
+
+        const broken = (await embedder.embedDocuments(["a"]).catch((error: unknown) => error)) as EmbeddingError;
+
+        expect(broken.code).toBe("bad-response");
+        expect(broken.message).toContain("non-finite");
+    });
+
+    test("normalises the vectors it returns", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setVectors([new Float32Array([3, 4, 0])]);
+
+        const [vector] = await embedder.embedDocuments(["a"]);
+
+        expect(vector.length).toBe(3);
+        expect(vector[0]).toBeCloseTo(0.6, 6);
+        expect(vector[1]).toBeCloseTo(0.8, 6);
+    });
+
+    test("an empty batch is answered without calling the provider", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        expect(await embedder.embedDocuments([])).toEqual([]);
+        expect(await embedder.embedQueries([])).toEqual([]);
+        expect(provider.calls).toEqual([]);
+    });
+
+    test("testEmbedding measures one probe sentence", async () => {
+        const provider = fakeProvider();
+        const { embedder } = make(provider);
+
+        provider.setVectors([new Float32Array([1, 0, 0, 0, 0])]);
 
         const result = await testEmbedding(embedder);
 
-        expect(result.dim).toBe(2);
+        expect(result.dim).toBe(5);
         expect(result.latencyMs).toBeGreaterThanOrEqual(0);
-        expect(calls[0].body.texts[0]).toBe("title: none | text: The quick brown fox jumps over the lazy dog.");
+        expect(provider.calls[0].texts).toHaveLength(1);
     });
 
-    test("fails with bad-response when the endpoint returns nothing", async () => {
-        const { embedder } = localHarness({ respond: () => Response.json({ vectors: [] }) });
+    test("describeProvider names the provider and its reason", () => {
+        const providerStatus: ProviderStatus = {
+            state: "unavailable",
+            providerId: "smiley-local-engine",
+            message: "The model file is missing.",
+        };
 
-        const error = await rejection(testEmbedding(embedder));
-
-        expect(error.code).toBe("bad-response");
+        expect(describeProvider(providerStatus)).toBe("unavailable (smiley-local-engine): The model file is missing.");
     });
 });

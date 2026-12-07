@@ -78,140 +78,8 @@
     min-width: 0;
 }
 
-/* ---------------------------------------------------------------------- steps */
-
-.sem-step {
-    display: grid;
-    gap: 10px;
-    min-width: 0;
-    border: 1px solid #262a34;
-    border-radius: 8px;
-    background: #15171c;
-    padding: 12px;
-}
-
-.sem-step-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-}
-
-.sem-step-num {
-    display: inline-grid;
-    flex: 0 0 auto;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    border: 1px solid #3a4050;
-    border-radius: 999px;
-    background: #20232c;
-    color: #c4cad8;
-    font-size: 0.72rem;
-    font-weight: 800;
-}
-
-.sem-step-head h6 {
-    min-width: 0;
-    margin: 0;
-    color: #ececf1;
-    font-size: 0.84rem;
-    font-weight: 700;
-}
-
-.sem-step-copy {
-    display: grid;
-    gap: 3px;
-    min-width: 0;
-}
-
-.sem-step-hint {
-    margin: 0;
-    color: #9da3b4;
-    font-size: 0.78rem;
-    font-weight: 400;
-    line-height: 1.4;
+.sem-metric strong{
     overflow-wrap: anywhere;
-}
-
-.sem-step-head h6,
-.sem-choice-title,
-.sem-fact-value,
-.sem-metric strong {
-    overflow-wrap: anywhere;
-}
-
-/* --------------------------------------------------------------- choice cards */
-
-.sem-choice-row {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    min-width: 0;
-}
-
-.sem-choice {
-    display: grid;
-    align-content: start;
-    gap: 4px;
-    min-width: 0;
-    min-height: 64px;
-    border: 1px solid #303440;
-    border-radius: 8px;
-    background: #101218;
-    color: #dfe3ef;
-    padding: 10px;
-    text-align: left;
-    font: inherit;
-    cursor: pointer;
-    transition:
-        border-color 140ms ease,
-        background 140ms ease;
-}
-
-.sem-choice:hover {
-    border-color: #4b5364;
-    background: #191b21;
-}
-
-.sem-choice.is-active {
-    border-color: #58657d;
-    background: #242b3a;
-    box-shadow: inset 0 0 0 1px rgba(126, 143, 180, 0.32);
-}
-
-.sem-choice:focus-visible {
-    outline: 2px solid rgba(126, 143, 180, 0.58);
-    outline-offset: 2px;
-}
-
-.sem-choice-title {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
-    min-width: 0;
-    color: #ececf1;
-    font-size: 0.84rem;
-    font-weight: 700;
-}
-
-.sem-choice-check {
-    flex: 0 0 auto;
-    color: #a9c0ff;
-    font-size: 0.8rem;
-    line-height: 1.4;
-}
-
-.sem-choice.is-active .sem-choice-title {
-    color: #e1e7ff;
-}
-
-.sem-choice small {
-    color: #9da3b4;
-    font-size: 0.76rem;
-    font-weight: 400;
-    line-height: 1.35;
 }
 
 /* --------------------------------------------------------------------- fields */
@@ -232,8 +100,7 @@
     font-weight: 700;
 }
 
-.sem-field-wide,
-.sem-help-wide {
+.sem-field-wide{
     grid-column: 1 / -1;
 }
 
@@ -256,14 +123,6 @@
     font-weight: 400;
     line-height: 1.35;
     overflow-wrap: anywhere;
-}
-
-.sem-help-wide {
-    margin: 0;
-    color: #9da3b4;
-    font-size: 0.76rem;
-    font-weight: 400;
-    line-height: 1.4;
 }
 
 .sem-field input,
@@ -326,43 +185,6 @@
     font-size: 0.8rem;
 }
 
-.sem-input-with-action {
-    position: relative;
-    display: flex;
-    min-width: 0;
-}
-
-.sem-input-with-action input {
-    padding-right: 60px;
-}
-
-.sem-input-action {
-    position: absolute;
-    top: 3px;
-    right: 3px;
-    bottom: 3px;
-    display: inline-flex;
-    align-items: center;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: #9da3b4;
-    padding: 0 8px;
-    font: inherit;
-    font-size: 0.72rem;
-    font-weight: 700;
-    cursor: pointer;
-}
-
-.sem-input-action:hover {
-    background: #242832;
-    color: #ececf1;
-}
-
-.sem-input-action:focus-visible {
-    outline: 2px solid rgba(126, 143, 180, 0.58);
-}
-
 .sem-input-row {
     display: flex;
     align-items: center;
@@ -409,44 +231,6 @@
     border-color: #4a5772;
     background: #30384a;
     color: #e1e7ff;
-}
-
-.sem-stage {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    align-items: baseline;
-    color: #9da3b4;
-    font-size: 0.78rem;
-    line-height: 1.4;
-}
-
-.sem-stage-step {
-    color: #dfe3ef;
-    font-weight: 700;
-}
-
-.sem-tp {
-    display: grid;
-    gap: 8px;
-    min-width: 0;
-    border: 1px solid #3f4a63;
-    border-radius: 9px;
-    background: #171a22;
-    padding: 10px 11px;
-}
-
-.sem-tp-text {
-    margin: 0;
-    color: #c8cede;
-    font-size: 0.8rem;
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-}
-
-.sem-tp-text strong {
-    color: #ececf1;
-    font-weight: 700;
 }
 
 .sem-unit {
@@ -540,12 +324,6 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
-}
-
-.sem-section-button {
-    min-height: 30px;
-    padding: 0 10px;
-    font-size: 0.78rem;
 }
 
 /* --------------------------------------------------------------------- toggle */
@@ -777,21 +555,6 @@
     border-top: none;
 }
 
-.sem-fact-label {
-    padding-top: 2px;
-    color: #9da3b4;
-    font-size: 0.7rem;
-    font-weight: 800;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-}
-
-.sem-fact-value {
-    min-width: 0;
-    color: #ececf1;
-    font-size: 0.84rem;
-}
-
 .sem-fact-inline {
     display: flex;
     flex-wrap: wrap;
@@ -807,36 +570,6 @@
 
 .sem-strong {
     font-weight: 700;
-}
-
-.sem-disk {
-    display: grid;
-    gap: 6px;
-    min-width: 0;
-}
-
-.sem-disk-row {
-    display: grid;
-    grid-template-columns: 62px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-}
-
-.sem-disk-row > span {
-    color: #dfe3ef;
-    font-size: 0.8rem;
-    font-weight: 600;
-}
-
-.sem-disk-row small {
-    color: #9da3b4;
-}
-
-.sem-disk-row .sem-button {
-    min-height: 28px;
-    padding: 0 8px;
-    font-size: 0.76rem;
 }
 
 /* ---------------------------------------------------------------------- notes */
@@ -940,17 +673,12 @@
 }
 
 .sem-reason,
-.sem-footnote,
-.sem-collapsed-hint {
+.sem-footnote{
     margin: 0;
     color: #9da3b4;
     font-size: 0.78rem;
     line-height: 1.4;
     overflow-wrap: anywhere;
-}
-
-.sem-collapsed-hint {
-    font-size: 0.82rem;
 }
 
 .sem-detail {
@@ -1014,14 +742,6 @@
 
 .sem-progress-meta small {
     overflow-wrap: anywhere;
-}
-
-.sem-task {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
 }
 
 /* ------------------------------------------------------------------- metrics */
@@ -1093,75 +813,6 @@
     font-size: 0.82rem;
     line-height: 1.45;
     text-align: center;
-}
-
-/* ------------------------------------------------------------------ advanced */
-
-.sem-advanced {
-    border: 1px solid #303440;
-    border-radius: 8px;
-    background: #191b21;
-}
-
-.sem-advanced > summary {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    min-height: 40px;
-    border-radius: 8px;
-    color: #dfe3ef;
-    padding: 10px 12px;
-    font-size: 0.86rem;
-    font-weight: 700;
-    list-style: none;
-    cursor: pointer;
-}
-
-.sem-advanced > summary::-webkit-details-marker {
-    display: none;
-}
-
-.sem-advanced > summary::after {
-    content: "▾";
-    color: #9da3b4;
-    font-size: 0.8rem;
-    transition: transform 140ms ease;
-}
-
-.sem-advanced[open] > summary::after {
-    transform: rotate(180deg);
-}
-
-.sem-advanced > summary:hover {
-    color: #ececf1;
-}
-
-.sem-advanced > summary:focus-visible {
-    outline: 2px solid rgba(126, 143, 180, 0.58);
-    outline-offset: -2px;
-}
-
-.sem-advanced-body {
-    display: grid;
-    gap: 12px;
-    border-top: 1px solid #262a34;
-    padding: 12px;
-}
-
-.sem-group {
-    display: grid;
-    gap: 8px;
-    min-width: 0;
-}
-
-.sem-group h6 {
-    margin: 0;
-    color: #9da3b4;
-    font-size: 0.74rem;
-    font-weight: 800;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
 }
 
 .sem-privacy {
@@ -1529,8 +1180,7 @@
 }
 
 @media (max-width: 640px) {
-    .sem-fields,
-    .sem-choice-row {
+    .sem-fields{
         grid-template-columns: 1fr;
     }
 
@@ -1551,10 +1201,6 @@
         padding: 10px;
     }
 
-    .sem-step {
-        padding: 10px;
-    }
-
     .sem-field input,
     .sem-field select {
         min-height: 40px;
@@ -1568,20 +1214,8 @@
         min-height: 104px;
     }
 
-    .sem-button,
-    .sem-input-action {
+    .sem-button{
         min-height: 40px;
-    }
-
-    .sem-input-action {
-        top: 2px;
-        right: 2px;
-        bottom: 2px;
-        padding: 0 10px;
-    }
-
-    .sem-input-with-action input {
-        padding-right: 66px;
     }
 
     .sem-button-ghost,
@@ -1590,16 +1224,8 @@
         min-height: 40px;
     }
 
-    .sem-disk-row .sem-button {
-        min-height: 40px;
-    }
-
     .sem-segment,
     .sem-tabs .sem-segment {
-        min-height: 40px;
-    }
-
-    .sem-section-button {
         min-height: 40px;
     }
 
@@ -1629,10 +1255,6 @@
     .sem-memory-toggle {
         min-height: 40px;
         padding: 0 10px;
-    }
-
-    .sem-choice {
-        min-height: 72px;
     }
 
     .sem-fact {

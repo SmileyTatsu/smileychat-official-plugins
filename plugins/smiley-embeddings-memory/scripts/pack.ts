@@ -15,7 +15,6 @@ const manifest = (await Bun.file(join(pluginDir, "plugin.json")).json()) as {
     id?: string;
     version?: string;
     main?: string;
-    serverMain?: string;
     styles?: string[];
 };
 
@@ -41,21 +40,6 @@ await mkdir(releaseDir, { recursive: true });
 const zip = new AdmZip();
 zip.addLocalFile(join(pluginDir, "plugin.json"), "", "plugin.json");
 zip.addLocalFolder(distDir, "dist");
-
-// A server module that was never built would only fail at install time (400).
-if (manifest.serverMain) {
-    if (!manifest.serverMain.startsWith("dist/")) {
-        console.error(`serverMain must live in dist/, found "${manifest.serverMain}".`);
-        process.exit(1);
-    }
-
-    if (!(await Bun.file(join(pluginDir, manifest.serverMain)).exists())) {
-        console.error(
-            `Build ${manifest.id} first (bun run build): ${manifest.serverMain} is missing.`,
-        );
-        process.exit(1);
-    }
-}
 
 for (const style of manifest.styles ?? []) {
     if (!style.startsWith("dist/")) {

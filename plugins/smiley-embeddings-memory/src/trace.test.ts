@@ -85,7 +85,7 @@ describe("createTrace", () => {
             seen.push("second");
         });
 
-        trace.log("error", "server", "boom");
+        trace.log("error", "provider", "boom");
         await tick();
 
         expect(seen).toEqual(["second"]);

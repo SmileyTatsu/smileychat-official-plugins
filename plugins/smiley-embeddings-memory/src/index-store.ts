@@ -1,5 +1,4 @@
 import { decodeVector, encodeVector } from "./vectors";
-import type { PrefixProfile } from "./models";
 
 /**
  * The subset of `api.storage` the index needs.
@@ -13,11 +12,19 @@ export type StorageLike = {
     remove(key: string): Promise<void>;
 };
 
+/**
+ * Identity of the vector space an index was built in.
+ *
+ * `id` is the provider's `EmbeddingsInfo.modelId`, stored verbatim. It is the
+ * only thing that decides whether vectors may be compared: 0.1.x wrote exactly
+ * the same strings for a local model (`local:<repo>/<file>`), so indexes built
+ * before the split keep working without a migration. `dim` is the vector length
+ * at build time; a provider that changes either makes `modelMatches` fail and
+ * the UI offers Re-index.
+ */
 export type IndexModelInfo = {
     id: string;
-    source: "local" | "api";
     dim: number;
-    prefixProfile: PrefixProfile;
 };
 
 export type IndexedChunk = {
@@ -159,7 +166,9 @@ export async function loadIndex(storage: StorageLike, chatId: string): Promise<C
 
     return {
         chatId,
-        model: { ...manifest.model },
+        // Only the fields this version reads: a 0.1.x manifest also carried
+        // `source` and `prefixProfile`, and spreading it would drag them along.
+        model: { id: manifest.model.id, dim: manifest.model.dim },
         chunks,
         messages: { ...(manifest.messages ?? {}) },
         updatedAt: manifest.updatedAt ?? "",
@@ -431,6 +440,13 @@ async function unregisterChat(storage: StorageLike, chatId: string): Promise<voi
     });
 }
 
+/**
+ * Reads the fields a 0.2.0 index needs. A manifest written by 0.1.x also has
+ * `source` and `prefixProfile`; they are ignored rather than rejected, because
+ * the id those builds wrote for a local model is the same string the provider
+ * reports now (see IndexModelInfo). Anything with an id and a usable dimension
+ * can be read; `modelMatches` decides whether it may be used.
+ */
 function isModelInfo(value: unknown): value is IndexModelInfo {
     if (!value || typeof value !== "object") {
         return false;
@@ -440,7 +456,6 @@ function isModelInfo(value: unknown): value is IndexModelInfo {
 
     return (
         typeof model.id === "string" &&
-        (model.source === "local" || model.source === "api") &&
         typeof model.dim === "number" &&
         model.dim > 0 &&
         Number.isInteger(model.dim)

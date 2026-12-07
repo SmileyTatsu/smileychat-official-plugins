@@ -1,17 +1,14 @@
 {
     "name": "smiley-embeddings-memory",
-    "version": "0.1.2",
+    "version": "0.2.0",
     "private": true,
     "type": "module",
     "scripts": {
-        "build": "bun build ./src/index.tsx --outdir ./dist --external preact && bun build ./src/server/main.ts --target bun --format esm --outfile ./dist/server.js",
+        "build": "bun build ./src/index.tsx --outdir ./dist --external preact",
         "typecheck": "tsc --noEmit",
         "test": "bun test",
         "update-types": "bun ./scripts/update-types.ts",
         "pack": "bun run build && bun ./scripts/pack.ts"
-    },
-    "dependencies": {
-        "fflate": "^0.8.2"
     },
     "devDependencies": {
         "@types/adm-zip": "latest",

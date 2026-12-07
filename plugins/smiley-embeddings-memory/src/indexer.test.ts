@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import { hashText } from "./chunking";
-import type { Embedder } from "./embedder";
+import type { Embedder, ProviderStatus } from "./embedder";
 import { EmbeddingError } from "./embedder";
-import { createIndexer, createOrphanSweeper } from "./indexer";
+import { createIndexer, createOrphanSweeper, isAutoDeferred } from "./indexer";
 import type { Indexer, IndexerChat } from "./indexer";
 import { indexKey, loadIndex } from "./index-store";
 import type { StorageLike } from "./index-store";
@@ -89,6 +89,10 @@ type Emb = {
     hold: number;
     blocked: (() => void) | null;
     error: Error | null;
+    /** What the fake provider reports, so the pause path can be exercised. */
+    state: ProviderStatus["state"];
+    /** `info().remote`: the provider sends the text to an API endpoint. */
+    remote: boolean;
 };
 
 function harness(overrides: Partial<PluginSettings> = {}) {
@@ -96,7 +100,6 @@ function harness(overrides: Partial<PluginSettings> = {}) {
     const trace = createTrace(500);
     let settings: PluginSettings = {
         ...DEFAULT_SETTINGS,
-        source: "local",
         autoIndexBacklog: true,
         chunkSize: 400,
         chunkOverlap: 0,
@@ -112,16 +115,21 @@ function harness(overrides: Partial<PluginSettings> = {}) {
         hold: 0,
         blocked: null,
         error: null,
+        state: "ready",
+        remote: false,
     };
 
     const embedder: Embedder = {
         get model() {
             return {
                 id: emb.id,
-                source: settings.source,
-                prefixProfile: "none" as const,
                 dim: emb.dim,
+                family: "gemma",
+                ...(emb.remote ? { remote: true } : {}),
             };
+        },
+        get status() {
+            return { state: emb.state, providerId: "test-provider" };
         },
         async embedDocuments(texts, signal) {
             emb.calls.push([...texts]);
@@ -166,6 +174,12 @@ function harness(overrides: Partial<PluginSettings> = {}) {
         },
         setChat(next: IndexerChat | null) {
             chatState = next;
+        },
+        setProvider(state: ProviderStatus["state"]) {
+            emb.state = state;
+        },
+        setRemote(remote: boolean) {
+            emb.remote = remote;
         },
     };
 }
@@ -442,27 +456,36 @@ describe("createIndexer", () => {
         expect(behind.detail).toContain("1 messages waiting");
     });
 
-    test("an API source needs consent before anything is sent", async () => {
-        const h = harness({ source: "api", apiNoticeAccepted: false });
+    test("no provider pauses indexing and a ready provider resumes it", async () => {
+        const h = harness();
         h.setChat(chat([msg("m1", "Hello there")]));
+        h.setProvider("missing");
 
+        // Neither the scheduled path nor an explicit run may throw per message.
         await h.indexer.reconcileNow();
         h.indexer.schedule();
         await sleep(40);
-
-        expect(h.emb.calls).toEqual([]);
-        expect((await h.indexer.status("fake-model")).state).toBe("needs-consent");
-        await expect(h.indexer.indexAll()).rejects.toThrow(/accept the notice/i);
-
-        h.setSettings({ apiNoticeAccepted: true });
         await h.indexer.indexAll();
 
-        expect(h.emb.calls).toHaveLength(1);
+        expect(h.emb.calls).toEqual([]);
+
+        const paused = await h.indexer.status("fake-model");
+
+        expect(paused.state).toBe("paused");
+        expect(paused.detail).toContain("Paused");
+        expect(describeIndexState(paused.state).label).toBe("Paused");
+
+        // The app calls schedule() again when the provider reports ready; that is
+        // the whole resume path, so it is what the test exercises.
+        h.setProvider("ready");
+        h.indexer.schedule();
+        await waitFor(() => h.emb.calls.length > 0);
+
         expect((await h.indexer.status("fake-model")).state).toBe("up-to-date");
     });
 
-    test("an API backlog above 20 waits for the user's Index all", async () => {
-        const h = harness({ source: "api", apiNoticeAccepted: true });
+    test("a backlog nobody asked for waits for Index this chat, but an existing index stays current", async () => {
+        const h = harness({ autoIndexBacklog: false });
         h.setChat(chat(manyMessages(25)));
 
         h.indexer.schedule();
@@ -490,6 +513,102 @@ describe("createIndexer", () => {
         expect(status.state).toBe("up-to-date");
         expect(status.chunks).toBe(26);
         expect(h.emb.calls).toHaveLength(3);
+    });
+
+    test("a remote provider leaves a big automatic backlog for Index this chat", async () => {
+        const h = harness({ autoIndexBacklog: true });
+        h.setRemote(true);
+        h.setChat(chat(manyMessages(25)));
+
+        h.indexer.schedule();
+        await sleep(60);
+
+        // 25 messages is over the 20-message automatic cap, so nothing is sent
+        // to an endpoint that may bill for it until the user asks for it.
+        expect(h.emb.calls).toEqual([]);
+
+        const waiting = await h.indexer.status("fake-model");
+
+        expect(waiting.state).toBe("empty");
+        expect(waiting.messagesPending).toBe(25);
+
+        // Manual indexing is never limited.
+        await h.indexer.indexAll();
+
+        expect(h.emb.calls).toHaveLength(2);
+        expect((await h.indexer.status("fake-model")).state).toBe("up-to-date");
+    });
+
+    test("a remote provider still auto-indexes a backlog up to the cap", async () => {
+        const h = harness();
+        h.setRemote(true);
+        h.setChat(chat(manyMessages(20)));
+
+        h.indexer.schedule();
+        await waitFor(() => h.emb.calls.length >= 2);
+        await sleep(20);
+
+        // Exactly the cap: the boundary is inclusive, as it was in 0.1.x.
+        expect((await h.indexer.status("fake-model")).state).toBe("up-to-date");
+        expect(h.emb.calls).toHaveLength(2);
+    });
+
+    test("a remote provider follows the automatic switch for the first backlog but keeps an indexed chat current", async () => {
+        const h = harness({ autoIndexBacklog: false });
+        h.setRemote(true);
+        h.setChat(chat(manyMessages(10)));
+
+        // Nobody asked for this chat to be indexed, and it would be billed.
+        h.indexer.schedule();
+        await sleep(60);
+
+        expect(h.emb.calls).toEqual([]);
+
+        await h.indexer.indexAll();
+
+        const afterManual = h.emb.calls.length;
+
+        // Once the user indexed it, a few new messages stay within the cap.
+        h.setChat(chat(manyMessages(12)));
+        h.indexer.schedule();
+        await sleep(60);
+
+        expect(h.emb.calls.length).toBeGreaterThan(afterManual);
+        expect((await h.indexer.status("fake-model")).state).toBe("up-to-date");
+    });
+
+    test("the status says why a remote backlog is waiting", async () => {
+        const h = harness();
+        h.setRemote(true);
+        h.setChat(chat(manyMessages(3)));
+
+        await h.indexer.indexAll();
+
+        h.setChat(chat(manyMessages(30)));
+        h.indexer.schedule();
+        await sleep(60);
+
+        const status = await h.indexer.status("fake-model");
+
+        expect(status.state).toBe("stale");
+        expect(status.messagesPending).toBe(27);
+        // The 0.1.x sentence, with "API source" said properly.
+        expect(status.detail).toContain("27 messages waiting to be indexed");
+        expect(status.detail).toContain("automatic indexing stops at 20 messages with a remote embeddings provider");
+        expect(isAutoDeferred(h.emb, status)).toBe(true);
+        expect(h.emb.calls).toHaveLength(1);
+    });
+
+    test("a local provider is never deferred, however big the backlog", async () => {
+        const h = harness();
+        h.setRemote(false);
+        h.setChat(chat(manyMessages(30)));
+
+        h.indexer.schedule();
+        await waitFor(() => h.emb.calls.length >= 2);
+        await sleep(20);
+
+        expect((await h.indexer.status("fake-model")).state).toBe("up-to-date");
     });
 
     test("the schedule debounce coalesces a burst into one run", async () => {

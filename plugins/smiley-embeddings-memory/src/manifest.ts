@@ -3,12 +3,12 @@ import type { PluginManifest } from "../types/smileychat-plugin-api";
 export const embeddingsMemoryManifest: PluginManifest = {
     id: "smiley-embeddings-memory",
     name: "Smiley Embeddings Memory",
-    version: "0.1.2",
+    version: "0.2.0",
     description:
-        "Long-chat memory by semantic search: indexes your messages and injects the most relevant old fragments into the prompt. Setup contacts third parties: it downloads the llama.cpp program from GitHub and an embedding model from Hugging Face, then runs that program on your computer (listening on 127.0.0.1 only). With the local source your chat text never leaves your device; with an API source your chat text is sent to the endpoint you configure.",
+        "Needs an embeddings provider (Smiley Local Engine is the official one). It indexes your chat messages and injects the most relevant old fragments into the prompt. It downloads nothing itself: the provider does. With a local provider your chat text never leaves your device; with an API provider it is sent to the endpoint configured there.",
     main: "dist/index.js",
-    serverMain: "dist/server.js",
-    minAppVersion: "0.0.6",
+    minAppVersion: "0.0.7",
+    requires: [{ capability: "embeddings", version: 1, optional: false }],
     permissions: [
         "state:read",
         "actions",
@@ -19,7 +19,6 @@ export const embeddingsMemoryManifest: PluginManifest = {
         "ui:modals",
         "ui:styles",
         "storage",
-        "server:process",
     ],
     apiVersion: 1,
     category: "memory-lore",

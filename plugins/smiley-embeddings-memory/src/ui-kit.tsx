@@ -11,7 +11,7 @@ import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 
 import type { IndexState, MemoryController } from "./controller";
-import type { ProcessState } from "./server/types";
+import type { ServiceHandleStatus } from "../types/smileychat-plugin-api";
 
 export type Tone = "neutral" | "ok" | "warn" | "error";
 
@@ -114,32 +114,6 @@ export function errorParts(error: unknown): ErrorParts {
 
 /* ------------------------------------------------------------------ formatting */
 
-/** SI units, matching how model sizes are quoted on the cards (176 MB, 2.5 GB). */
-export function formatBytes(bytes: number | undefined): string {
-    if (!Number.isFinite(bytes ?? NaN) || (bytes ?? 0) <= 0) {
-        return "0 B";
-    }
-
-    const size = bytes as number;
-
-    // Non-breaking space: "620 MB" must not split across two lines in a progress label.
-    const gap = "\u00a0";
-
-    if (size < 1000) {
-        return `${Math.round(size)}${gap}B`;
-    }
-
-    if (size < 1000 * 1000) {
-        return `${Math.round(size / 1000)}${gap}kB`;
-    }
-
-    if (size < 1000 * 1000 * 1000) {
-        return `${Math.round(size / (1000 * 1000))}${gap}MB`;
-    }
-
-    return `${(size / (1000 * 1000 * 1000)).toFixed(1)}${gap}GB`;
-}
-
 /** Local wall-clock time; ISO timestamps from the controller stay machine-readable. */
 export function formatClock(iso: string | undefined): string {
     if (!iso) {
@@ -169,8 +143,8 @@ export function describeIndexState(state: IndexState): { label: string; tone: To
             return { label: "Indexing", tone: "neutral" };
         case "model-mismatch":
             return { label: "Other model", tone: "warn" };
-        case "needs-consent":
-            return { label: "Needs consent", tone: "warn" };
+        case "paused":
+            return { label: "Paused", tone: "warn" };
         case "error":
             return { label: "Error", tone: "error" };
         case "empty":
@@ -183,17 +157,22 @@ export function describeIndexState(state: IndexState): { label: string; tone: To
     }
 }
 
-export function describeProcessState(state: ProcessState): { label: string; tone: Tone } {
+/**
+ * The embeddings provider's state, as the handle reports it. `missing` means no
+ * plugin provides the capability at all, which is a setup problem rather than a
+ * failure, so it warns instead of erroring.
+ */
+export function describeProviderState(state: ServiceHandleStatus["state"]): { label: string; tone: Tone } {
     switch (state) {
         case "ready":
             return { label: "Ready", tone: "ok" };
         case "starting":
             return { label: "Starting", tone: "warn" };
-        case "error":
-            return { label: "Error", tone: "error" };
-        case "stopped":
+        case "unavailable":
+            return { label: "Unavailable", tone: "error" };
+        case "missing":
         default:
-            return { label: "Stopped", tone: "neutral" };
+            return { label: "No provider", tone: "warn" };
     }
 }
 
@@ -571,65 +550,6 @@ export function TextField({
     );
 }
 
-export function PasswordField({
-    label,
-    help,
-    value,
-    placeholder,
-    onCommit,
-    disabled,
-}: {
-    label: string;
-    help?: string;
-    value: string;
-    placeholder?: string;
-    onCommit: (next: string) => void;
-    disabled?: boolean;
-}) {
-    const id = useId();
-    const [visible, setVisible] = useState(false);
-    const { text, setText, setEditing, commit } = useCommittedText(value, onCommit);
-
-    return (
-        <Field label={label} help={help} id={id}>
-            <div className="sem-input-with-action">
-                <input
-                    id={id}
-                    autoComplete="off"
-                    className="sem-mono"
-                    disabled={disabled}
-                    placeholder={placeholder}
-                    spellcheck={false}
-                    type={visible ? "text" : "password"}
-                    value={text}
-                    onBlur={commit}
-                    // A few environments never deliver blur; change is the fallback.
-                    onChange={commit}
-                    onFocus={() => setEditing(true)}
-                    onInput={(event) => setText(event.currentTarget.value)}
-                    onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                            event.preventDefault();
-                            event.currentTarget.blur();
-                        }
-                    }}
-                />
-                <button
-                    type="button"
-                    className="sem-input-action"
-                    aria-label={visible ? "Hide API key" : "Show API key"}
-                    aria-pressed={visible}
-                    title={visible ? "Hide API key" : "Show API key"}
-                    disabled={disabled}
-                    onClick={() => setVisible((next) => !next)}
-                >
-                    {visible ? "Hide" : "Show"}
-                </button>
-            </div>
-        </Field>
-    );
-}
-
 export function TextAreaField({
     label,
     help,
@@ -806,37 +726,3 @@ export function NumberField({
     );
 }
 
-export function SelectField<T extends string>({
-    label,
-    help,
-    value,
-    options,
-    onChange,
-    disabled,
-}: {
-    label: string;
-    help?: string;
-    value: T;
-    options: Array<{ value: T; label: string }>;
-    onChange: (next: T) => void;
-    disabled?: boolean;
-}) {
-    const id = useId();
-
-    return (
-        <Field label={label} help={help} id={id}>
-            <select
-                id={id}
-                disabled={disabled}
-                value={value}
-                onChange={(event) => onChange(event.currentTarget.value as T)}
-            >
-                {options.map((option) => (
-                    <option key={option.value} value={option.value}>
-                        {option.label}
-                    </option>
-                ))}
-            </select>
-        </Field>
-    );
-}

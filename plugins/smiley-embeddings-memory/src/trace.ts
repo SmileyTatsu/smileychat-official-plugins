@@ -11,7 +11,7 @@ import type { RetrievalResult } from "./retrieval";
 
 export type TraceLevel = "debug" | "info" | "warn" | "error";
 
-export type TraceScope = "index" | "retrieval" | "server" | "embed" | "ui";
+export type TraceScope = "index" | "retrieval" | "provider" | "embed" | "ui";
 
 export type TraceEntry = {
     at: string;

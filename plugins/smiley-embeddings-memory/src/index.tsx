@@ -7,6 +7,12 @@
  * background indexing, and the stylesheet. Everything it creates is torn down by
  * the returned cleanup function.
  *
+ * Since 0.2.0 the plugin embeds nothing itself. It takes a handle on the app's
+ * `embeddings@1` capability; a provider plugin (Smiley Local Engine is the
+ * official one) is what loads a model and answers. The handle is subscribed once
+ * so a provider that appears, changes model or becomes ready is picked up
+ * without a reload, and so an absent provider costs nothing at all.
+ *
  * Nothing here is allowed to break a generation: the injector never throws and
  * indexing is fire-and-forget.
  */
@@ -14,16 +20,15 @@
 import type { SmileyPluginApi } from "../types/smileychat-plugin-api";
 
 import type { MemoryController } from "./controller";
-import { EmbeddingError, createEmbedder, testEmbedding } from "./embedder";
+import { EmbeddingError, createEmbedder, describeProvider, testEmbedding } from "./embedder";
 import type { Embedder } from "./embedder";
-import { createHostClient } from "./host-client";
 import { createIndexer, createOrphanSweeper } from "./indexer";
 import { buildInjection, runWithTimeout } from "./injection";
 import { chatMessagesForIndex, messagesFingerprint, retrievalMessages } from "./messages";
 import { MemoryModal } from "./modal";
 import { emptyRetrievalResult, retrieveMemories } from "./retrieval";
 import type { RetrievalResult } from "./retrieval";
-import { DEFAULT_SETTINGS, SETTINGS_KEY, activeModelOf, normalizeSettings, serverConfigOf } from "./settings";
+import { DEFAULT_SETTINGS, SETTINGS_KEY, normalizeSettings } from "./settings";
 import type { PluginSettings } from "./settings";
 import { MemorySettingsPanel } from "./settings-panel";
 // `with { type: "text" }` is what hands over the stylesheet itself; a plain CSS
@@ -36,15 +41,12 @@ import type { Trace, TraceLevel, TraceScope } from "./trace";
 /** Delay before the orphan sweep, so it never competes with activation. */
 const SWEEP_DELAY_MS = 3000;
 
-/** Settings writes are debounced: the wizard changes several fields in a row. */
-const CONFIG_PUSH_DELAY_MS = 800;
-
 export async function activate(api: SmileyPluginApi) {
     const trace = createMirroredTrace(api);
 
-    // The embedding API key lives in these settings, which the app stores as
-    // plain local JSON (`api.settings`). `connections:secrets` is not used: this
-    // key is not a chat-provider key, and the panel says so.
+    // These settings are plain local data (`api.settings`): no secret lives here
+    // any more, because no key or endpoint does. A 0.1.x engine configuration is
+    // preserved once as `legacyEngine` for the engine plugin to import.
     const handle = await api.settings.register<PluginSettings>({
         key: SETTINGS_KEY,
         defaultValues: DEFAULT_SETTINGS,
@@ -52,12 +54,14 @@ export async function activate(api: SmileyPluginApi) {
     });
 
     let settings = normalizeSettings(handle.get() ?? DEFAULT_SETTINGS);
-    let embedder: Embedder = createEmbedder(settings, { hostFetch: api.host.fetch });
-    let lastServerConfig = JSON.stringify(serverConfigOf(settings));
-    let serverTimer: ReturnType<typeof setTimeout> | undefined;
-    let disposed = false;
 
-    const host = createHostClient(api.host.fetch);
+    // One handle for the whole activation: the app keeps it valid while the
+    // plugin runs, and `get()`/`status()` are cheap, so nothing is cached here.
+    const service = api.services.use("embeddings");
+    const embedder: Embedder = createEmbedder({
+        service,
+        getSettings: () => settings,
+    });
 
     const listeners = new Set<() => void>();
     let notifyQueued = false;
@@ -112,43 +116,43 @@ export async function activate(api: SmileyPluginApi) {
     });
 
     /**
-     * Rebuilds the embedder and pushes the server-relevant subset of the
-     * settings. The push only happens for the local source: an API-only setup
-     * has no llama-server to configure, and an unapproved plugin would only
-     * produce noise.
+     * The provider is the one thing whose change does not reach this plugin as a
+     * settings or snapshot update, so it gets its own subscription. The line is
+     * logged only when the state or the model actually changed: a provider that
+     * reports progress must not fill the log once per message.
      */
-    function applySettings(): void {
-        embedder = createEmbedder(settings, { hostFetch: api.host.fetch });
+    let lastProviderLine = "";
 
-        const next = JSON.stringify(serverConfigOf(settings));
+    function noteProvider(): void {
+        const status = embedder.status;
+        const line = describeProvider(status);
+        // Once per change, never per message: the log says where the text went,
+        // because that is the one thing memory cannot decide and the user
+        // genuinely cannot see.
+        const destination = embedder.model.remote ? "text leaves the device" : "text stays on the device";
 
-        if (settings.source !== "local" || next === lastServerConfig) {
-            return;
+        if (line !== lastProviderLine) {
+            lastProviderLine = line;
+            trace.log(
+                status.state === "ready" ? "info" : "debug",
+                "provider",
+                `embeddings: ${line}${status.state === "ready" ? `, ${destination}` : ""}`,
+            );
         }
 
-        lastServerConfig = next;
-
-        if (serverTimer !== undefined) {
-            clearTimeout(serverTimer);
+        // A provider that just became ready resumes whatever the indexer had to
+        // leave behind. `schedule()` is debounced and a no-op without a chat.
+        if (status.state === "ready") {
+            indexer.schedule();
         }
-
-        serverTimer = setTimeout(() => {
-            serverTimer = undefined;
-
-            if (disposed) {
-                return;
-            }
-
-            void host
-                .saveConfig(serverConfigOf(settings))
-                .then(() => trace.log("debug", "server", "config: saved"))
-                // Debug, not error: the plugin may simply not be approved yet,
-                // and the panel shows that state on its own.
-                .catch((error: unknown) => {
-                    trace.log("debug", "server", `config: not saved (${describe(error)})`);
-                });
-        }, CONFIG_PUSH_DELAY_MS);
     }
+
+    const unsubscribeProvider = service.onChange(() => {
+        noteProvider();
+        notify();
+    });
+
+    noteProvider();
 
     /**
      * `api.model.estimateTokens` only accepts a message array and requires the
@@ -214,16 +218,16 @@ export async function activate(api: SmileyPluginApi) {
 
         updateSettings(patch) {
             // Optimistic so the controls respond immediately; the handle echoes
-            // the normalized value back through its subscription.
+            // the normalized value back through its subscription. The embedder
+            // reads the settings it needs at call time, so a change needs no
+            // rebuild, and the next index run picks the new values up by itself.
             settings = normalizeSettings({ ...settings, ...patch });
-            applySettings();
             notify();
 
             void handle
                 .set(settings)
                 .then((saved) => {
                     settings = normalizeSettings(saved);
-                    applySettings();
                     notify();
                 })
                 .catch((error: unknown) => {
@@ -240,8 +244,8 @@ export async function activate(api: SmileyPluginApi) {
         },
 
         trace,
-        host,
         embedder: () => embedder,
+        provider: () => embedder.status,
 
         activeChatId: () => api.state.getSnapshot()?.activeChat?.id ?? null,
 
@@ -249,7 +253,9 @@ export async function activate(api: SmileyPluginApi) {
         // field), so the viewer shows its own text box for the dry run.
         currentDraft: () => null,
 
-        indexStatus: () => indexer.status(activeModelOf(settings).id),
+        // An empty id while no provider is registered: the status is `paused`
+        // then, and the id is only compared against the index's own.
+        indexStatus: () => indexer.status(embedder.model.id),
         progress: () => indexer.progress(),
         indexAll: () => indexer.indexAll(),
         reindex: () => indexer.reindex(),
@@ -406,30 +412,23 @@ export async function activate(api: SmileyPluginApi) {
         },
     });
 
-    // Settings, index/indexer and trace changes all reach the panels through the
-    // controller; server state reaches them through the trace lines the host
-    // calls write, so there is no separate server subscription.
+    // Settings, index/indexer, provider and trace changes all reach the panels
+    // through the controller.
     const unsubscribeSettings = handle.subscribe((next) => {
         settings = normalizeSettings(next);
-        applySettings();
         notify();
     });
     const unsubscribeIndexer = indexer.onChange(notify);
     const unsubscribeTrace = trace.onChange(notify);
 
     return () => {
-        disposed = true;
         clearTimeout(sweepTimer);
-
-        if (serverTimer !== undefined) {
-            clearTimeout(serverTimer);
-            serverTimer = undefined;
-        }
 
         unsubscribeState();
         unsubscribeSettings();
         unsubscribeIndexer();
         unsubscribeTrace();
+        unsubscribeProvider();
         // Aborts an in-flight embedding request and clears the debounce timer.
         indexer.dispose();
         listeners.clear();

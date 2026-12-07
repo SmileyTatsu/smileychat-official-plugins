@@ -1,40 +1,39 @@
 /**
- * Embedding clients: an OpenAI-compatible HTTP endpoint, or the plugin's own
- * server module through `api.host` (which owns the local `llama-server`).
+ * The embedder: a thin, honest view over the app's `embeddings@1` service.
  *
- * Both paths do the same three things: apply the model's text prefixes, send
- * batches of 16, and return unit-length Float32Arrays ordered like the input.
+ * This plugin owns no HTTP client, no model catalog and no prefixes since
+ * 0.2.0. It asks a provider plugin (Smiley Local Engine is the official one) to
+ * embed text and only decides *how much of the chat* to embed. The provider
+ * applies whatever prefix or instruction the model expects, because it is told
+ * the `role` of each text: `document` for stored chunks, `query` for search.
+ *
+ * Two properties matter for the rest of the plugin:
+ * - `model` is read at call time, so a provider that switches model is picked up
+ *   by the next index read, and the existing "index built with another model"
+ *   handling fires by itself (indexes are keyed by `EmbeddingsInfo.modelId`,
+ *   whose ids for a user's local setup are the same strings 0.1.x wrote).
+ * - `status` never throws and says `missing` when no provider is registered, so
+ *   callers can go quiet instead of throwing once per chat message.
  */
 
-import { formatDocument, formatQuery } from "./models";
-import { activeModelOf } from "./settings";
-import type { EmbeddingSource, PluginSettings } from "./settings";
-import type { PrefixProfile } from "./models";
+import type {
+    EmbeddingsEmbedOptions,
+    EmbeddingsError,
+    EmbeddingsErrorCode,
+    EmbeddingsInfo,
+    EmbeddingsService,
+    ServiceHandle,
+    ServiceHandleStatus,
+} from "../types/smileychat-plugin-api";
+
 import { normalize } from "./vectors";
 
-/** `api.host.fetch`: only this plugin's server module is reachable through it. */
-export type HostFetch = (path: string, init?: RequestInit) => Promise<Response>;
-
-export type ActiveModel = {
-    id: string;
-    source: EmbeddingSource;
-    prefixProfile: PrefixProfile;
-    /** Known only for catalog models; custom and manual files stay unknown. */
-    dim?: number;
-};
-
-export type EmbeddingErrorCode =
-    | "auth"
-    | "unreachable"
-    | "not-found"
-    | "rate-limit"
-    | "server"
-    | "bad-response"
-    | "timeout"
-    | "aborted"
-    | "too-long"
-    | "not-ready"
-    | "not-installed";
+/**
+ * The contract's codes plus `no-provider`, which is this plugin's own: the
+ * capability has no such error because a missing provider never reaches
+ * `embed()` at all (it has no implementation to call).
+ */
+export type EmbeddingErrorCode = EmbeddingsErrorCode | "no-provider";
 
 /**
  * `message` says what happened, `hint` says what the user can do about it; the
@@ -53,60 +52,159 @@ export class EmbeddingError extends Error {
     }
 }
 
+/** What the provider says about itself right now. */
+export type ProviderStatus = {
+    state: ServiceHandleStatus["state"];
+    message?: string;
+    providerId?: string;
+    /** The provider's `info()`, when one is registered. */
+    info?: EmbeddingsInfo;
+};
+
+/** The model identity the index is keyed by. */
+export type ActiveModel = {
+    /** `EmbeddingsInfo.modelId`; empty while no provider is registered. */
+    id: string;
+    /** Vector length, when the provider knows it before the first embed. */
+    dim?: number;
+    /** Coarse family from the provider, e.g. `gemma` or `qwen3`; drives the threshold. */
+    family?: string;
+    /**
+     * `info().remote`: true when the provider sends the texts to an API endpoint.
+     * Automatic indexing is capped then (see the indexer's REMOTE_AUTO_LIMIT).
+     */
+    remote?: boolean;
+    /** Human-readable name for the settings panel. */
+    label?: string;
+};
+
 export type Embedder = {
+    /** Read at call time: a provider that switched model changes this. */
     model: ActiveModel;
+    /** Read at call time; never throws. */
+    status: ProviderStatus;
     embedDocuments(texts: string[], signal?: AbortSignal): Promise<Float32Array[]>;
     embedQueries(texts: string[], signal?: AbortSignal): Promise<Float32Array[]>;
 };
 
 export type EmbedderDeps = {
-    hostFetch: HostFetch;
-    fetchImpl?: typeof fetch;
-    /** Injected by tests so retry backoff does not sleep for real. */
-    delay?: (ms: number) => Promise<void>;
+    service: ServiceHandle<EmbeddingsService>;
+    /** Read at call time: the query instruction lives in the live settings. */
+    getSettings(): { qwenTask: string };
 };
 
-/** Small enough that a slow CPU model answers before the request times out. */
-const BATCH_SIZE = 16;
-const MAX_ATTEMPTS = 3;
-const BACKOFF_BASE_MS = 400;
-const REQUEST_TIMEOUT_MS = 60_000;
 const PROBE_TEXT = "The quick brown fox jumps over the lazy dog.";
 
-export function createEmbedder(settings: PluginSettings, deps: EmbedderDeps): Embedder {
-    const model = activeModelOf(settings);
-    const fetchImpl = deps.fetchImpl ?? fetch;
-    const wait = deps.delay ?? sleep;
+/** True when a provider is registered and able to embed right now. */
+export function isProviderReady(status: ProviderStatus): boolean {
+    return status.state === "ready";
+}
+
+/** One line for the trace log, used when the provider state changes. */
+export function describeProvider(status: ProviderStatus): string {
+    if (status.state === "missing") {
+        return "no embeddings provider";
+    }
+
+    const name = status.info?.label ?? status.providerId ?? "embeddings provider";
+    const detail = status.message ? `: ${status.message}` : "";
+
+    return `${status.state} (${name})${detail}`;
+}
+
+export function createEmbedder(deps: EmbedderDeps): Embedder {
+    const readStatus = (): ProviderStatus => {
+        const handle = deps.service.status();
+        let info: EmbeddingsInfo | undefined;
+
+        try {
+            info = deps.service.get()?.info();
+        } catch {
+            // `info()` is synchronous and cheap by contract; a broken provider
+            // must not break a whole prompt build over it.
+            info = undefined;
+        }
+
+        return {
+            state: handle.state,
+            ...(handle.message ? { message: handle.message } : {}),
+            ...(handle.providerId ? { providerId: handle.providerId } : {}),
+            ...(info ? { info } : {}),
+        };
+    };
+
+    const readModel = (status: ProviderStatus): ActiveModel => {
+        const info = status.info;
+
+        if (!info) {
+            return { id: "" };
+        }
+
+        return {
+            id: info.modelId,
+            ...(info.dimensions ? { dim: info.dimensions } : {}),
+            ...(info.family ? { family: info.family } : {}),
+            // Absent means local; only an explicit `true` marks a remote provider.
+            ...(info.remote ? { remote: true } : {}),
+            label: info.label,
+        };
+    };
 
     const embed = async (
         texts: string[],
-        kind: "document" | "query",
+        role: "document" | "query",
         signal?: AbortSignal,
     ): Promise<Float32Array[]> => {
         if (texts.length === 0) {
             return [];
         }
 
-        const formatted = texts.map((text) => formatForModel(text, kind, model.prefixProfile, settings.qwenTask));
-        const batches = splitBatches(formatted);
-        const out: Float32Array[] = [];
-
-        // Sequential on purpose: the local server processes one batch at a time
-        // anyway, and a parallel burst on a paid API is harder to stop.
-        for (const batch of batches) {
-            const vectors =
-                model.source === "api"
-                    ? await embedApiBatch(batch, settings, fetchImpl, wait, signal)
-                    : await embedLocalBatch(batch, deps.hostFetch, signal);
-
-            out.push(...vectors);
+        if (signal?.aborted) {
+            throw abortedError();
         }
 
-        return out;
+        const status = readStatus();
+
+        // Checked before the call so a provider that is starting or gone costs
+        // nothing per message: the answer is an error the callers translate into
+        // "no memories" at most once.
+        if (!isProviderReady(status)) {
+            throw unavailableError(status);
+        }
+
+        const service = deps.service.get();
+
+        if (!service) {
+            throw unavailableError({ state: "missing" });
+        }
+
+        // Document and query are separate roles on purpose: the provider turns
+        // them into the prefix or instruction the model was trained with. The
+        // instruction is only meaningful for query text (Qwen3-style models).
+        const options: EmbeddingsEmbedOptions = {
+            role,
+            ...(role === "query" ? { instruction: deps.getSettings().qwenTask } : {}),
+            ...(signal ? { signal } : {}),
+        };
+
+        let vectors: Float32Array[];
+
+        try {
+            vectors = await service.embed(texts, options);
+        } catch (error) {
+            throw asEmbeddingError(error, signal);
+        }
+
+        return checkVectors(vectors, texts.length);
     };
 
     return {
-        model,
+        get model() {
+            return readModel(readStatus());
+        },
+        get status() {
+            return readStatus();
+        },
         embedDocuments: (texts, signal) => embed(texts, "document", signal),
         embedQueries: (texts, signal) => embed(texts, "query", signal),
     };
@@ -121,434 +219,144 @@ export async function testEmbedding(embedder: Embedder): Promise<{ dim: number; 
     if (vectors.length !== 1) {
         throw new EmbeddingError(
             "bad-response",
-            "The endpoint returned no vector for the test sentence.",
-            "Check the base URL and the model name; the endpoint is not answering like an embeddings API.",
+            "The embeddings provider returned no vector for the test sentence.",
+            "Check the embeddings provider in Options > Plugins; it is not answering like an embeddings service.",
         );
     }
 
     return { dim: vectors[0].length, latencyMs };
 }
 
-function formatForModel(text: string, kind: "document" | "query", profile: PrefixProfile, task: string) {
-    // `none` is a no-op in both formatters, so the "only when not none" rule of
-    // the design is expressed by the profile itself.
-    return kind === "document" ? formatDocument(text, profile) : formatQuery(text, profile, task);
-}
-
-function splitBatches<T>(items: T[]): T[][] {
-    const batches: T[][] = [];
-
-    for (let start = 0; start < items.length; start += BATCH_SIZE) {
-        batches.push(items.slice(start, start + BATCH_SIZE));
-    }
-
-    return batches;
-}
-
-async function embedApiBatch(
-    input: string[],
-    settings: PluginSettings,
-    fetchImpl: typeof fetch,
-    wait: (ms: number) => Promise<void>,
-    signal?: AbortSignal,
-): Promise<Float32Array[]> {
-    const url = `${settings.api.baseUrl}/embeddings`;
-    const headers: Record<string, string> = { "content-type": "application/json" };
-
-    // An empty key is normal for a local OpenAI-compatible server, and sending
-    // `Bearer ` there is rejected by some of them.
-    if (settings.api.apiKey) {
-        headers.authorization = `Bearer ${settings.api.apiKey}`;
-    }
-
-    const body = JSON.stringify({ model: settings.api.model, input, encoding_format: "float" });
-
-    let lastError: EmbeddingError | undefined;
-
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-        if (signal?.aborted) {
-            throw abortedError();
-        }
-
-        try {
-            const response = await requestWithDeadline(url, body, headers, fetchImpl, signal);
-
-            if (!response.ok) {
-                throw errorForStatus(response.status, await safeText(response), url);
-            }
-
-            return validateVectors(parseApiBody(await safeJson(response)));
-        } catch (error) {
-            const mapped = asEmbeddingError(error);
-
-            // A wrong key or a wrong URL answers the same way every time, so only
-            // transient failures are repeated.
-            if (!isRetryable(mapped) || attempt === MAX_ATTEMPTS) {
-                throw mapped;
-            }
-
-            lastError = mapped;
-            await wait(BACKOFF_BASE_MS * 2 ** (attempt - 1));
-        }
-    }
-
-    throw lastError ?? new EmbeddingError("server", `The embedding endpoint at ${url} kept failing.`, "Try again later.");
-}
-
-async function requestWithDeadline(
-    url: string,
-    body: string,
-    headers: Record<string, string>,
-    fetchImpl: typeof fetch,
-    signal?: AbortSignal,
-): Promise<Response> {
-    const controller = new AbortController();
-    let timedOut = false;
-
-    const onAbort = () => controller.abort();
-
-    if (signal) {
-        if (signal.aborted) {
-            controller.abort();
-        } else {
-            signal.addEventListener("abort", onAbort, { once: true });
-        }
-    }
-
-    const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-    }, REQUEST_TIMEOUT_MS);
-
-    try {
-        return await fetchImpl(url, { method: "POST", headers, body, signal: controller.signal });
-    } catch (error) {
-        if (timedOut) {
-            throw new EmbeddingError(
-                "timeout",
-                `The embedding endpoint did not answer within ${REQUEST_TIMEOUT_MS / 1000} s.`,
-                "Try again, or use a local endpoint: a slow remote server delays every message.",
-            );
-        }
-
-        if (signal?.aborted) {
-            throw abortedError();
-        }
-
-        // `fetch` rejects with a TypeError for a refused connection *and* for a
-        // CORS rejection; the browser does not tell them apart, so the hint covers both.
-        throw new EmbeddingError(
-            "unreachable",
-            `Could not reach the embedding endpoint at ${url}.`,
-            "If the endpoint is remote, it must allow this page's origin (CORS). If it is local, start it and allow this page's origin.",
-        );
-    } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-    }
-}
-
-function parseApiBody(raw: unknown): number[][] {
-    const data = isRecord(raw) && Array.isArray(raw.data) ? raw.data : null;
-
-    if (!data) {
-        throw new EmbeddingError(
-            "bad-response",
-            "The endpoint replied with something that is not an embeddings response.",
-            "Check the base URL (it usually ends in /v1) and that the model name is an embedding model.",
-        );
-    }
-
-    const ordered: number[][] = new Array(data.length);
-
-    for (const entry of data) {
-        const index = isRecord(entry) && typeof entry.index === "number" ? entry.index : -1;
-        const embedding = isRecord(entry) && Array.isArray(entry.embedding) ? entry.embedding : null;
-
-        if (!embedding || !Number.isInteger(index) || index < 0 || index >= data.length || ordered[index]) {
-            throw new EmbeddingError(
-                "bad-response",
-                "The endpoint returned vectors without usable indexes.",
-                "Check the base URL and the model name; the endpoint is not answering like an OpenAI-compatible API.",
-            );
-        }
-
-        ordered[index] = embedding.map((value) => Number(value));
-    }
-
-    return ordered;
-}
-
 /**
- * Shared shape check for both sources: every vector the same size, finite, and
- * normalised, so a later dot product is already a cosine.
+ * The provider promises finite, unit-length vectors of one size. They are
+ * checked here anyway (a shape surprise must be a clear error, not a corrupt
+ * index) and normalised once more so a slightly-off provider cannot skew every
+ * cosine: normalising a unit vector changes nothing.
  */
-function validateVectors(rows: number[][]): Float32Array[] {
-    if (rows.length === 0) {
+function checkVectors(vectors: Float32Array[], expected: number): Float32Array[] {
+    if (!Array.isArray(vectors) || vectors.length !== expected) {
         throw new EmbeddingError(
             "bad-response",
-            "The endpoint returned no vectors.",
-            "Check the model name; some providers return an empty list for an unknown model.",
+            `The embeddings provider returned ${Array.isArray(vectors) ? vectors.length : 0} vectors for ${expected} texts.`,
+            "Check the embeddings provider in Options > Plugins; it is not answering like an embeddings service.",
         );
     }
 
-    const dim = rows[0].length;
+    const dim = vectors[0]?.length ?? 0;
 
     if (dim === 0) {
         throw new EmbeddingError(
             "bad-response",
-            "The endpoint returned empty vectors.",
-            "Check the model name; an embedding model must return at least one number per text.",
+            "The embeddings provider returned an empty vector.",
+            "Check the model in the embeddings provider's settings; an embedding model returns at least one number per text.",
         );
     }
 
-    const out = rows.map((row) => {
-        if (row.length !== dim) {
+    return vectors.map((vector) => {
+        if (!(vector instanceof Float32Array) || vector.length !== dim) {
             throw new EmbeddingError(
                 "bad-response",
-                `The endpoint returned vectors of different sizes (${dim} and ${row.length}).`,
-                "Check the model name; a router that spreads requests across models cannot be indexed.",
+                `The embeddings provider returned vectors of different sizes (${dim} and ${vector?.length ?? 0}).`,
+                "Check the model in the embeddings provider's settings; a router that spreads requests across models cannot be indexed.",
             );
         }
 
-        const vector = new Float32Array(dim);
-
-        for (let i = 0; i < dim; i += 1) {
-            const value = row[i];
-
-            if (typeof value !== "number" || !Number.isFinite(value)) {
+        for (let i = 0; i < vector.length; i += 1) {
+            if (!Number.isFinite(vector[i])) {
                 throw new EmbeddingError(
                     "bad-response",
-                    "The endpoint returned a vector with a missing or non-numeric value.",
-                    "Check the model name; the endpoint is not answering like an embeddings API.",
+                    "The embeddings provider returned a vector with a non-finite value.",
+                    "Check the model in the embeddings provider's settings, then try again.",
                 );
             }
-
-            vector[i] = value;
         }
 
         return normalize(vector);
     });
-
-    return out;
 }
 
-function errorForStatus(status: number, body: string, url: string): EmbeddingError {
-    const snippet = body.trim().slice(0, 200);
+/** The hint every "no provider" path points at, so the fix is one place. */
+export const NO_PROVIDER_HINT =
+    "Enable Smiley Local Engine (or another embeddings provider) in Options > Plugins";
 
-    if (status === 401 || status === 403) {
+function unavailableError(status: ProviderStatus): EmbeddingError {
+    if (status.state === "starting") {
         return new EmbeddingError(
-            "auth",
-            `The embedding endpoint refused the API key (HTTP ${status}).`,
-            "Check the API key in the plugin settings.",
+            "not-ready",
+            `The embeddings provider is still starting${status.message ? `: ${status.message}` : "."}`,
+            "Wait a few seconds and try again; the first load reads the model.",
         );
     }
 
-    if (status === 404) {
+    if (status.state === "missing") {
         return new EmbeddingError(
-            "not-found",
-            `The embedding endpoint at ${url} answered 404.`,
-            "This server has no /embeddings endpoint or the model name is wrong.",
-        );
-    }
-
-    if (status === 429) {
-        return new EmbeddingError(
-            "rate-limit",
-            "The embedding endpoint is rate-limiting requests (HTTP 429).",
-            "Wait a moment and try again, or lower how much of the chat is indexed.",
-        );
-    }
-
-    if (status >= 500) {
-        return new EmbeddingError(
-            "server",
-            `The embedding endpoint failed with HTTP ${status}.`,
-            "Try again; if it keeps failing, check the endpoint's status page or logs.",
-        );
-    }
-
-    if (status === 400 || status === 422) {
-        return new EmbeddingError(
-            "bad-response",
-            `The endpoint rejected the request${snippet ? `: ${snippet}` : ` (HTTP ${status}).`}`,
-            "Check the model name and that the endpoint is OpenAI-compatible.",
+            "no-provider",
+            "No embeddings provider is enabled.",
+            NO_PROVIDER_HINT,
         );
     }
 
     return new EmbeddingError(
-        "bad-response",
-        `The embedding endpoint replied HTTP ${status}${snippet ? `: ${snippet}` : "."}`,
-        "Check the base URL; it usually ends in /v1.",
+        "no-provider",
+        status.message || "The embeddings provider is not available.",
+        NO_PROVIDER_HINT,
     );
-}
-
-async function embedLocalBatch(
-    texts: string[],
-    hostFetch: HostFetch,
-    signal?: AbortSignal,
-): Promise<Float32Array[]> {
-    if (signal?.aborted) {
-        throw abortedError();
-    }
-
-    let response: Response;
-
-    try {
-        response = await hostFetch("/embed", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ texts }),
-            signal,
-        });
-    } catch {
-        if (signal?.aborted) {
-            throw abortedError();
-        }
-
-        // `api.host.fetch` rejects when the module is not approved or not running;
-        // it never reaches llama-server, so this is a setup problem, not a crash.
-        throw new EmbeddingError(
-            "not-ready",
-            "The plugin's server module is not reachable.",
-            "Approve `server:process` in Options > Plugins > Approvals and make sure the plugin is enabled.",
-        );
-    }
-
-    if (!response.ok) {
-        throw await localErrorFor(response);
-    }
-
-    const raw = await safeJson(response);
-    const vectors = isRecord(raw) && Array.isArray(raw.vectors) ? raw.vectors : null;
-
-    if (!vectors) {
-        throw new EmbeddingError(
-            "bad-response",
-            "The local embedding server returned no vectors.",
-            "This is a plugin bug; check the plugin's server log.",
-        );
-    }
-
-    return validateVectors(vectors.map((row) => (Array.isArray(row) ? row.map(Number) : [])));
-}
-
-async function localErrorFor(response: Response): Promise<EmbeddingError> {
-    const raw = await safeJson(response);
-    const error = isRecord(raw) && isRecord(raw.error) ? raw.error : null;
-    const code = error && typeof error.code === "string" ? error.code : "";
-    const detail = error && typeof error.message === "string" ? error.message : "";
-
-    if (code === "not-installed") {
-        // The module knows exactly what is missing (binary, build, model file), so
-        // its own message is the actionable one; a generic sentence would hide it.
-        return new EmbeddingError(
-            "not-installed",
-            detail || "Nothing needed for local embeddings is installed yet.",
-            "Open Semantic Memory settings and press Install and test.",
-        );
-    }
-
-    if (code === "starting-failed") {
-        return new EmbeddingError(
-            "not-ready",
-            `The local embedding server failed to start${detail ? `: ${detail}` : "."}`,
-            "Check the plugin's server log; the binary or model path may be wrong.",
-        );
-    }
-
-    if (code === "not-ready") {
-        return new EmbeddingError(
-            "not-ready",
-            `The local embedding server is not ready${detail ? `: ${detail}` : "."}`,
-            "Wait a few seconds and try again; the first load reads the model from disk.",
-        );
-    }
-
-    if (code === "too-long") {
-        return new EmbeddingError(
-            "too-long",
-            "The text is longer than the local model's context.",
-            "Lower the chunk size in the plugin settings.",
-        );
-    }
-
-    if (code === "bad-request") {
-        return new EmbeddingError(
-            "bad-response",
-            `The local embedding server rejected the request${detail ? `: ${detail}` : "."}`,
-            "This is a plugin bug; report it with the server log.",
-        );
-    }
-
-    if (code === "busy") {
-        return new EmbeddingError(
-            "server",
-            "The local embedding server is busy.",
-            "Try again in a moment.",
-        );
-    }
-
-    // The app itself answers 404/503 when the module is missing or failed to boot.
-    if (response.status === 404 || response.status === 503) {
-        return new EmbeddingError(
-            "not-ready",
-            "The plugin's server module is not running.",
-            "Approve `server:process` in Options > Plugins > Approvals and make sure the plugin is enabled.",
-        );
-    }
-
-    return new EmbeddingError(
-        "server",
-        `The local embedding server failed (HTTP ${response.status})${detail ? `: ${detail}` : "."}`,
-        "Check the plugin's server log.",
-    );
-}
-
-function asEmbeddingError(error: unknown): EmbeddingError {
-    if (error instanceof EmbeddingError) {
-        return error;
-    }
-
-    if (error instanceof Error && error.name === "AbortError") {
-        return abortedError();
-    }
-
-    return new EmbeddingError(
-        "bad-response",
-        `The embedding request failed: ${error instanceof Error ? error.message : String(error)}`,
-        "Check the base URL and the model name, then try again.",
-    );
-}
-
-function isRetryable(error: EmbeddingError): boolean {
-    return error.code === "rate-limit" || error.code === "server" || error.code === "unreachable";
 }
 
 function abortedError(): EmbeddingError {
     return new EmbeddingError("aborted", "The embedding request was cancelled.", "Nothing to do; the app cancelled it.");
 }
 
-async function safeJson(response: Response): Promise<unknown> {
-    try {
-        return await response.json();
-    } catch {
-        return null;
+/**
+ * Provider errors already carry a code and a hint that describe the provider's
+ * own setup, which is exactly what the user has to fix, so both are kept. The
+ * contract types that shape as `EmbeddingsError`; this plugin's UI also knows
+ * `EmbeddingError`, so the object is re-wrapped in that class and stays
+ * assignable to `EmbeddingsError` whenever the code came from a provider.
+ */
+function asEmbeddingError(error: unknown, signal?: AbortSignal): EmbeddingError {
+    if (error instanceof EmbeddingError) {
+        return error;
     }
-}
 
-async function safeText(response: Response): Promise<string> {
-    try {
-        return await response.text();
-    } catch {
-        return "";
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return abortedError();
     }
+
+    const candidate = error as Partial<EmbeddingsError> | null;
+    const message =
+        typeof candidate?.message === "string" && candidate.message
+            ? candidate.message
+            : "The embedding request failed.";
+    const hint =
+        typeof candidate?.hint === "string"
+            ? candidate.hint
+            : "Check the embeddings provider in Options > Plugins, then try again.";
+
+    // Only codes the contract defines are passed through: a provider inventing
+    // one would otherwise smuggle an unhandled value into the UI and the log.
+    if (typeof candidate?.code === "string" && isProviderErrorCode(candidate.code)) {
+        return new EmbeddingError(candidate.code, message, hint);
+    }
+
+    return new EmbeddingError("bad-response", message, hint);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+/** The contract's codes, without this plugin's own `no-provider`. */
+const PROVIDER_ERROR_CODES: readonly EmbeddingsErrorCode[] = [
+    "auth",
+    "unreachable",
+    "not-found",
+    "rate-limit",
+    "server",
+    "bad-response",
+    "timeout",
+    "aborted",
+    "too-long",
+    "not-ready",
+    "not-installed",
+];
 
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+function isProviderErrorCode(value: string): value is EmbeddingsErrorCode {
+    return (PROVIDER_ERROR_CODES as readonly string[]).includes(value);
 }

@@ -7,7 +7,7 @@
  */
 
 import type { Embedder } from "./embedder";
-import { EmbeddingError } from "./embedder";
+import { EmbeddingError, describeProvider } from "./embedder";
 import { hashText } from "./chunking";
 import { modelMatches } from "./index-store";
 import type { ChatIndex, IndexedChunk } from "./index-store";
@@ -17,6 +17,7 @@ import { rankVectors } from "./vectors";
 
 export type NoMatchReason =
     | "disabled"
+    | "no-provider"
     | "empty-index"
     | "model-mismatch"
     | "no-queries"
@@ -142,14 +143,23 @@ export async function retrieveMemories(input: RetrievalInput): Promise<Retrieval
         return finish("no match: disabled", "disabled");
     }
 
+    // No provider (or one that is still loading): answer before the index is
+    // even looked at. This is the per-turn cost of an unconfigured memory: one
+    // cheap status read, no exception, no log line per message.
+    if (embedder.status.state !== "ready") {
+        const detail = describeProvider(embedder.status);
+
+        return finish(`no match: ${detail}`, "no-provider", detail);
+    }
+
     if (!index || index.chunks.length === 0) {
         return finish("no match: empty index", "empty-index");
     }
 
     const match = modelMatches(index, {
         id: embedder.model.id,
-        // An unknown dimension (custom model, manual file) is only comparable
-        // against the index's own, which is the best guess available.
+        // An unknown dimension is only comparable against the index's own, which
+        // is the best guess available.
         dim: embedder.model.dim ?? index.model.dim,
     });
 
@@ -196,8 +206,8 @@ export async function retrieveMemories(input: RetrievalInput): Promise<Retrieval
         index.chunks,
         (chunk) => stale.has(chunk) || recent.has(index.chunks[chunk].messageId),
     );
-    // The embedder knows which prefix profile (and therefore which model family)
-    // is answering, which is what decides the sensible cut-off.
+    // The embedder knows which model family (and therefore which calibrated
+    // cut-off) is answering.
     //
     // The cut-off is absolute on purpose: a relative band ("keep only what is
     // within X of the best match") cannot reject an unrelated turn, because the
@@ -205,7 +215,7 @@ export async function retrieveMemories(input: RetrievalInput): Promise<Retrieval
     // come from the two-message window itself (an unrelated question inherits
     // its neighbour's score), which the cut-off cannot repair either; see the
     // calibration note on DEFAULT_THRESHOLDS.
-    const threshold = effectiveThreshold(settings, embedder.model.prefixProfile);
+    const threshold = effectiveThreshold(settings, embedder.model.family);
 
     working.skippedRecent = skipped - stale.size;
     working.skippedStale = stale.size;

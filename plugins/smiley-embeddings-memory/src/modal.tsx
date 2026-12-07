@@ -1,6 +1,6 @@
 /**
  * The plugin's viewer modal: what the last turn injected, a dry run against a
- * draft, the index/server state, and the trace log.
+ * draft, the index and provider state, and the trace log.
  *
  * This is the "why did nothing get injected" surface, so every tab answers with
  * the numbers the retrieval code actually produced instead of a summary of them.
@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import type { IndexerProgress, MemoryController } from "./controller";
+import { destinationShort, textDestination } from "./copy";
 import type { Memory, NoMatchReason, RetrievalResult } from "./retrieval";
 import type { LastInjection, TraceEntry, TraceLevel } from "./trace";
 import {
@@ -24,9 +25,8 @@ import {
     StatusChip,
     cx,
     describeIndexState,
-    describeProcessState,
+    describeProviderState,
     errorParts,
-    formatBytes,
     formatClock,
     useController,
     usePoll,
@@ -45,14 +45,15 @@ const TABS: Array<{ value: Tab; label: string }> = [
 
 const REASON_TEXT: Record<NoMatchReason, string> = {
     disabled: "Memory is off, so nothing is retrieved.",
+    "no-provider": "No embeddings provider is ready, so there was nothing to compare with.",
     "empty-index": "This chat has no index yet. Run Index this chat in settings.",
     "model-mismatch": "The index was built with another model. Re-index to use the current one.",
     "no-queries": "There was no text to search with.",
     "all-in-recent-window": "Every match is inside the recent messages that are already in the prompt.",
     "below-threshold": "The best match is below the similarity threshold in settings.",
     "token-cap": "The memories do not fit within the memory token cap.",
-    timeout: "The embedder did not answer before the timeout.",
-    "embedding-error": "The embedder failed, so nothing could be compared.",
+    timeout: "The embeddings provider did not answer before the timeout.",
+    "embedding-error": "The embeddings provider failed, so nothing could be compared.",
 };
 
 const LEVEL_TONE: Record<TraceLevel, Tone> = {
@@ -216,11 +217,9 @@ function DryRunTab({ controller }: { controller: MemoryController }) {
 
 function StatusTab({ controller }: { controller: MemoryController }) {
     const indexPoll = usePoll(() => controller.indexStatus(), 2500, true);
-    const serverPoll = usePoll(() => controller.host.status(), 4000, true);
     const [busy, setBusy] = useState(false);
     const [failure, setFailure] = useState<ErrorParts | null>(null);
-    // Both polled errors can be on screen at once, and each is still true after the
-    // other is dismissed, so dismissal is a list. A message that changes shows again.
+    // A message that changes shows again, so dismissal is compared by text.
     const [dismissed, setDismissed] = useState<string[]>([]);
     const hideError = (message: string) =>
         setDismissed((previous) => (previous.includes(message) ? previous : [...previous, message]));
@@ -228,10 +227,10 @@ function StatusTab({ controller }: { controller: MemoryController }) {
     const index = indexPoll.value;
     const progress: IndexerProgress = controller.progress();
     const settings = controller.settings();
+    const provider = controller.provider();
+    const model = controller.embedder().model;
     const indexChip = index ? describeIndexState(index.state) : null;
-    const process = serverPoll.value?.process;
-    const processChip = process ? describeProcessState(process.state) : null;
-    const installer = serverPoll.value?.installer;
+    const providerChip = describeProviderState(provider.state);
 
     async function run(action: () => Promise<void>) {
         if (busy) {
@@ -249,15 +248,14 @@ function StatusTab({ controller }: { controller: MemoryController }) {
         } finally {
             setBusy(false);
             indexPoll.reload();
-            serverPoll.reload();
         }
     }
 
     const canIndex =
         settings.enabled &&
+        provider.state === "ready" &&
         !progress.running &&
         !busy &&
-        (settings.source !== "api" || settings.apiNoticeAccepted) &&
         (index?.messagesTotal ?? 0) > 0;
 
     return (
@@ -298,7 +296,7 @@ function StatusTab({ controller }: { controller: MemoryController }) {
                         title={canIndex ? undefined : "Needs an open chat with messages, memory on, and no running job."}
                         onClick={() => void run(() => controller.indexAll())}
                     >
-                        Index all
+                        Index this chat
                     </Button>
                     <ConfirmButton
                         label="Re-index"
@@ -332,53 +330,31 @@ function StatusTab({ controller }: { controller: MemoryController }) {
                 ) : null}
             </Section>
 
-            <Section title="Local server" description="Only the local source runs a program on this computer.">
-                {serverPoll.error ? (
-                    <Note tone="warn">Server tools are not reachable: {serverPoll.error.message}</Note>
-                ) : null}
-
+            <Section
+                title="Embeddings provider"
+                description="Memory embeds nothing itself; this is the plugin that does."
+                actions={<StatusChip tone={providerChip.tone}>{providerChip.label}</StatusChip>}
+            >
                 <div className="sem-metrics">
+                    <Metric label="State" value={providerChip.label} tone={providerChip.tone} />
+                    <Metric label="Provider" value={provider.providerId ?? "—"} />
+                    <Metric label="Model" value={model.label ?? (model.id || "—")} />
+                    <Metric label="Dimensions" value={model.dim ? `${model.dim}` : "—"} />
+                    <Metric label="Family" value={model.family ?? "—"} />
+                    <Metric label="Model id" value={model.id || "—"} />
                     <Metric
-                        label="Process"
-                        value={processChip?.label ?? "—"}
-                        tone={processChip?.tone}
-                    />
-                    <Metric
-                        label="Device"
-                        value={
-                            process?.device ??
-                            process?.backend ??
-                            "—"
-                        }
-                    />
-                    <Metric
-                        label="GPU layers"
-                        value={
-                            process?.layersTotal !== undefined
-                                ? `${process.layersOffloaded ?? 0}/${process.layersTotal}`
-                                : "—"
-                        }
-                    />
-                    <Metric
-                        label="Binary"
-                        value={installer?.binary.installed ? formatBytes(installer.binary.bytesOnDisk) : "not installed"}
-                    />
-                    <Metric
-                        label="Model"
-                        value={installer?.model.installed ? formatBytes(installer.model.bytesOnDisk) : "not installed"}
-                    />
-                    <Metric
-                        label="Port"
-                        value={process?.port ? `${process.port}` : "—"}
-                        tone={processChip?.tone}
+                        label="Text"
+                        value={destinationShort(model)}
+                        tone={model.remote ? "warn" : "neutral"}
                     />
                 </div>
 
-                {process?.lastError && !dismissed.includes(process.lastError) ? (
-                    <ErrorBox
-                        message={process.lastError}
-                        onDismiss={() => hideError(process.lastError!)}
-                    />
+                {provider.message && provider.state !== "ready" ? (
+                    <Note tone="warn">{provider.message}</Note>
+                ) : null}
+
+                {provider.state === "ready" ? (
+                    <Note tone={model.remote ? "warn" : "info"}>{textDestination(model)}</Note>
                 ) : null}
             </Section>
         </div>

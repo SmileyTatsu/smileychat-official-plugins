@@ -63,9 +63,7 @@ class MemoryStorage implements StorageLike {
 
 const model = {
     id: "embeddinggemma-test",
-    source: "local" as const,
     dim: 4,
-    prefixProfile: "gemma" as const,
 };
 
 function vector(dim: number, seed: number): Float32Array {

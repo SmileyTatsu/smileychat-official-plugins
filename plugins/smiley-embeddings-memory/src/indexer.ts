@@ -12,11 +12,19 @@
  *   overlapping the previous one.
  * - Progress is persisted per message (`appendMessageChunks`), so a cancel, a
  *   crash or a reload keeps every message that already finished.
+ *
+ * Since 0.2.0 the vectors come from the app's `embeddings@1` service. When no
+ * provider is ready (missing, disabled, or still loading its model) a run ends
+ * before it reads the index: no exception, no failure state, and the next
+ * trigger — the state subscription re-fires `schedule()` when the provider
+ * becomes ready — picks the work up again. Automatic runs also respect the
+ * provider's `remote` flag: bulk work against a provider that sends the text
+ * away waits for the user to ask for it.
  */
 
 import { chunkText } from "./chunking";
 import type { Embedder } from "./embedder";
-import { EmbeddingError } from "./embedder";
+import { EmbeddingError, describeProvider } from "./embedder";
 import type { IndexState, IndexStatus, IndexerProgress } from "./controller";
 import type { ChatIndex, StorageLike } from "./index-store";
 import {
@@ -87,8 +95,30 @@ type RunKind = "reconcile" | "all";
  */
 const EMBED_BATCH = 16;
 
-/** Above this, an API backlog waits for the user's own "Index all". */
-const API_AUTO_LIMIT = 20;
+/**
+ * Above this, an automatic run against a remote provider waits for the user's
+ * own "Index this chat". The number is the 0.1.x one (it was `API_AUTO_LIMIT`
+ * and keyed on the API source): 20 messages is a handful of requests at most,
+ * which is small enough that a chat switch cannot quietly spend real money.
+ */
+export const REMOTE_AUTO_LIMIT = 20;
+
+/**
+ * True when the backlog is exactly the case automatic indexing leaves alone: a
+ * remote provider and more than the cap. The UI uses it to decide whether the
+ * status detail explains the wait; everything else about the policy lives in
+ * `autoAllowed`.
+ */
+export function isAutoDeferred(
+    model: { remote?: boolean },
+    status: { state: IndexState; messagesPending: number },
+): boolean {
+    return (
+        Boolean(model.remote) &&
+        status.messagesPending > REMOTE_AUTO_LIMIT &&
+        (status.state === "stale" || status.state === "empty")
+    );
+}
 
 const DEFAULT_SCHEDULE_MS = 1500;
 
@@ -193,27 +223,33 @@ export function createIndexer(deps: IndexerDeps): Indexer {
     /**
      * Auto-index policy for the debounced path.
      *
-     * Local embeddings cost nothing, so a backlog is indexed as soon as the user
-     * allowed it. API embeddings cost money, so a large backlog waits for an
-     * explicit "Index all" and the status shows `stale` in the meantime.
+     * A provider that keeps the text on this device costs nothing, so the user's
+     * switch is the only limit: with it on, a backlog is indexed in the
+     * background; with it off, an index that already exists is still kept up to
+     * date, but a chat that was never indexed waits for "Index this chat".
+     *
+     * A provider that reports `remote` sends every text away and may charge for
+     * it, so automatic indexing is capped: the small diff of a chat switch or a
+     * new message is embedded, and anything bigger waits for the user to press
+     * "Index this chat". This is the 0.1.x API-source rule, moved from
+     * `settings.source` to the capability's own `info().remote` flag, because
+     * memory no longer knows or chooses where the vectors come from. Manual runs
+     * are never limited.
      */
-    function autoAllowed(settings: PluginSettings, plan: ReconcilePlan, index: ChatIndex | null): boolean {
-        if (settings.source === "local") {
-            return settings.autoIndexBacklog || index !== null;
+    function autoAllowed(model: { remote?: boolean }, settings: PluginSettings, plan: ReconcilePlan, index: ChatIndex | null): boolean {
+        // The same rule for every provider: a chat that already has an index keeps
+        // up with new messages, and an unindexed one waits for the switch.
+        if (!(settings.autoIndexBacklog || index !== null)) {
+            return false;
         }
 
-        return plan.toEmbed.length <= API_AUTO_LIMIT;
+        // A remote provider is billed per message, so the run is also capped.
+        return !model.remote || plan.toEmbed.length <= REMOTE_AUTO_LIMIT;
     }
 
     function requireManualRun(settings: PluginSettings): void {
         if (!settings.enabled) {
             throw new Error("Memory is turned off. Enable it in the plugin settings before indexing.");
-        }
-
-        if (settings.source === "api" && !settings.apiNoticeAccepted) {
-            throw new Error(
-                "Before indexing with an API embedding source, accept the notice in the plugin settings: your chat text is sent to that endpoint.",
-            );
         }
     }
 
@@ -271,6 +307,16 @@ export function createIndexer(deps: IndexerDeps): Indexer {
             return;
         }
 
+        // No provider, or one that is still loading its model: end the run here.
+        // This is the same shape as the model-mismatch branch below — no failure,
+        // no error state, just "nothing to do yet" — and the provider's own state
+        // change re-fires `schedule()`, so the run resumes without a user action.
+        if (embedder.status.state !== "ready") {
+            trace.log("debug", "index", `index: paused, ${describeProvider(embedder.status)}`);
+            notify();
+            return;
+        }
+
         let index: ChatIndex | null;
 
         try {
@@ -282,11 +328,13 @@ export function createIndexer(deps: IndexerDeps): Indexer {
 
         const plan = planReconcile(index, chat.messages);
 
-        if (kind === "reconcile" && !autoAllowed(settings, plan, index)) {
+        if (kind === "reconcile" && !autoAllowed(model, settings, plan, index)) {
             trace.log(
                 "debug",
                 "index",
-                `index: waiting, ${plan.toEmbed.length} messages pending and auto-indexing does not cover them`,
+                `index: waiting, ${plan.toEmbed.length} messages pending and auto-indexing does not cover them${
+                    model.remote ? " (remote embeddings provider)" : ""
+                }`,
             );
             notify();
             return;
@@ -307,9 +355,7 @@ export function createIndexer(deps: IndexerDeps): Indexer {
             // no empty index behind.
             index = createIndex(chatId, {
                 id: model.id,
-                source: model.source,
                 dim: model.dim,
-                prefixProfile: model.prefixProfile,
             });
             cached = { chatId, modelId: model.id, index };
         }
@@ -421,9 +467,7 @@ export function createIndexer(deps: IndexerDeps): Indexer {
 
                     target = createIndex(chatId, {
                         id: model.id,
-                        source: model.source,
                         dim: vectors[0].length,
-                        prefixProfile: model.prefixProfile,
                     });
                     cached = { chatId, modelId: model.id, index: target };
                 }
@@ -547,7 +591,9 @@ export function createIndexer(deps: IndexerDeps): Indexer {
     async function status(activeModelId: string): Promise<IndexStatus> {
         const chat = deps.getChat();
         const settings = deps.getSettings();
-        const embedderModel = deps.getEmbedder().model;
+        const embedder = deps.getEmbedder();
+        const embedderModel = embedder.model;
+        const providerState = embedder.status;
 
         if (!chat) {
             return {
@@ -594,6 +640,7 @@ export function createIndexer(deps: IndexerDeps): Indexer {
             failure,
             index,
             pending,
+            providerReady: providerState.state === "ready",
         });
 
         const status: IndexStatus = {
@@ -610,7 +657,15 @@ export function createIndexer(deps: IndexerDeps): Indexer {
             status.indexModelId = index.model.id;
         }
 
-        const detail = detailFor(state, { mismatch, pending, lastError: failure?.message ?? loadError });
+        const detail = detailFor(state, {
+            mismatch,
+            pending,
+            lastError: failure?.message ?? loadError,
+            provider: describeProvider(providerState),
+            // Whether this pending backlog is the kind automatic indexing leaves
+            // alone: a remote provider and more than REMOTE_AUTO_LIMIT messages.
+            deferred: isAutoDeferred(embedderModel, { state, messagesPending: pending }),
+        });
 
         if (detail) {
             status.detail = detail;
@@ -682,11 +737,6 @@ export function createIndexer(deps: IndexerDeps): Indexer {
             return;
         }
 
-        // Nothing may be sent to an endpoint the user has not been told about.
-        if (settings.source === "api" && !settings.apiNoticeAccepted) {
-            return;
-        }
-
         await enqueue("reconcile", chat.id);
     }
 
@@ -695,10 +745,6 @@ export function createIndexer(deps: IndexerDeps): Indexer {
             const settings = deps.getSettings();
 
             if (!settings.enabled || !deps.getChat()) {
-                return;
-            }
-
-            if (settings.source === "api" && !settings.apiNoticeAccepted) {
                 return;
             }
 
@@ -879,14 +925,19 @@ function deriveState(
         failure: Failure | null;
         index: ChatIndex | null;
         pending: number;
+        /** False while no provider is registered or the one that is cannot embed yet. */
+        providerReady: boolean;
     },
 ): IndexState {
     if (!settings.enabled) {
         return "disabled";
     }
 
-    if (settings.source === "api" && !settings.apiNoticeAccepted) {
-        return "needs-consent";
+    // Before a run can do anything it needs vectors, so a missing or starting
+    // provider outranks every other state: "Error" would blame the index for a
+    // plugin that is simply not enabled yet.
+    if (!input.providerReady) {
+        return "paused";
     }
 
     if (input.running) {
@@ -929,18 +980,31 @@ function deriveState(
 
 function detailFor(
     state: IndexState,
-    input: { mismatch?: string; pending: number; lastError?: string },
+    input: { mismatch?: string; pending: number; lastError?: string; provider: string; deferred: boolean },
 ): string | undefined {
     if (state === "model-mismatch") {
         return input.mismatch ?? input.lastError;
     }
 
-    if (state === "stale") {
-        return `${input.pending} messages waiting to be indexed`;
+    if (state === "stale" || state === "empty") {
+        // Same sentence as always, with the reason appended only when the reason
+        // exists: a remote provider makes automatic indexing stop at the limit,
+        // so a bigger backlog is not broken, it is waiting for the user.
+        const waiting = `${input.pending} messages waiting to be indexed`;
+
+        return input.deferred && state === "stale"
+            ? `${waiting}; automatic indexing stops at ${REMOTE_AUTO_LIMIT} messages with a remote embeddings provider, so use Index this chat`
+            : state === "stale"
+              ? waiting
+              : undefined;
     }
 
     if (state === "error") {
         return input.lastError;
+    }
+
+    if (state === "paused") {
+        return `Paused: ${input.provider}. Indexing resumes as soon as it is ready.`;
     }
 
     return undefined;

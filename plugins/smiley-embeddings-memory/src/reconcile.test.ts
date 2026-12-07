@@ -8,9 +8,7 @@ import { planReconcile } from "./reconcile";
 
 const model = {
     id: "embeddinggemma-test",
-    source: "local" as const,
     dim: 4,
-    prefixProfile: "gemma" as const,
 };
 
 /** An index whose entries are exactly the given texts, as a previous run left it. */

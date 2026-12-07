@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import type { ActiveModel, Embedder } from "./embedder";
+import type { ActiveModel, Embedder, ProviderStatus } from "./embedder";
 import { EmbeddingError } from "./embedder";
 import { hashText } from "./chunking";
 import type { ChatIndex, IndexModelInfo } from "./index-store";
@@ -26,7 +26,7 @@ function makeIndex(
 ): ChatIndex {
     return {
         chatId: "chat-1",
-        model: { id: "local:test/model.gguf", source: "local", dim: 3, prefixProfile: "none", ...model },
+        model: { id: "local:test/model.gguf", dim: 3, ...model },
         chunks: chunks.map((chunk) => ({
             id: `${chunk.messageId}:${chunk.ord}`,
             messageId: chunk.messageId,
@@ -48,12 +48,16 @@ function hashesOf(...messages: { id: string; text: string }[]): Record<string, s
 
 function fakeEmbedder(
     queryVectors: Float32Array[],
-    options: { model?: Partial<ActiveModel>; error?: Error } = {},
+    options: { model?: Partial<ActiveModel>; error?: Error; providerState?: ProviderStatus["state"] } = {},
 ) {
     const state = { queries: [] as string[] };
+    const providerState = options.providerState ?? "ready";
 
     const embedder: Embedder = {
-        model: { id: "local:test/model.gguf", source: "local", prefixProfile: "none", dim: 3, ...options.model },
+        model: { id: "local:test/model.gguf", dim: 3, ...options.model },
+        get status() {
+            return { state: providerState, providerId: "test-provider" };
+        },
         async embedDocuments() {
             return [];
         },
@@ -206,7 +210,28 @@ describe("retrieveMemories", () => {
         expect(result.line).toBe("no match: all below threshold (best 0.20)");
     });
 
-    test("uses the model profile's calibrated threshold when the setting is auto", async () => {
+    test("no ready provider means no memories, and the provider is never called", async () => {
+        const index = makeIndex([{ messageId: "m1", ord: 0, text: "alpha", vector: [1, 0, 0] }]);
+        const { embedder, state } = fakeEmbedder([unit(1, 0, 0)], { providerState: "starting" });
+
+        const result = await retrieveMemories({
+            index,
+            messages: messagesOf("one", "two"),
+            settings: settingsWith(),
+            embedder,
+            estimateTokens: charTokens,
+        });
+
+        expect(result.reason).toBe("no-provider");
+        expect(result.memories).toEqual([]);
+        expect(result.injectedText).toBe("");
+        expect(result.detail).toContain("starting");
+        // Degrading quietly means the query is not even built for a provider that
+        // cannot answer.
+        expect(state.queries).toEqual([]);
+    });
+
+    test("uses the model family's calibrated threshold when the setting is auto", async () => {
         // 0.65 sits between Qwen3's 0.59 cut-off and Gemma's 0.76: unrelated text
         // scores that high for Gemma, so only one of the two may inject it.
         const index = makeIndex([{ messageId: "m1", ord: 0, text: "alpha", vector: [0.65, 0.759934, 0] }]);
@@ -216,7 +241,7 @@ describe("retrieveMemories", () => {
             index,
             messages: messagesOf("one", "two"),
             settings: settingsWith({ threshold: null }),
-            embedder: fakeEmbedder([query], { model: { prefixProfile: "qwen3" } }).embedder,
+            embedder: fakeEmbedder([query], { model: { family: "qwen3" } }).embedder,
             estimateTokens: charTokens,
         });
 
@@ -226,7 +251,7 @@ describe("retrieveMemories", () => {
             index,
             messages: messagesOf("one", "two"),
             settings: settingsWith({ threshold: null }),
-            embedder: fakeEmbedder([query], { model: { prefixProfile: "gemma" } }).embedder,
+            embedder: fakeEmbedder([query], { model: { family: "gemma" } }).embedder,
             estimateTokens: charTokens,
         });
 
@@ -242,7 +267,7 @@ describe("retrieveMemories", () => {
             index,
             messages: messagesOf("one", "two"),
             settings: settingsWith({ threshold: 0.9 }),
-            embedder: fakeEmbedder([query], { model: { prefixProfile: "qwen3" } }).embedder,
+            embedder: fakeEmbedder([query], { model: { family: "qwen3" } }).embedder,
             estimateTokens: charTokens,
         });
 
@@ -252,7 +277,7 @@ describe("retrieveMemories", () => {
             index,
             messages: messagesOf("one", "two"),
             settings: settingsWith({ threshold: 0.1 }),
-            embedder: fakeEmbedder([query], { model: { prefixProfile: "gemma" } }).embedder,
+            embedder: fakeEmbedder([query], { model: { family: "gemma" } }).embedder,
             estimateTokens: charTokens,
         });
 
