@@ -1,0 +1,554 @@
+/*
+ * Styles for the Local Engine settings panel.
+ *
+ * Every selector is `.sole-` prefixed so nothing here can leak into the app or another plugin.
+ * Surfaces, borders and control rules follow the app's dark tokens (`--surface-*` in
+ * src/app/App.css), so this panel reads as one more card in Options instead of a window bolted on:
+ *   #191b21 card · #171a22 note · #15171c recessed · #101218 input
+ *   #303440 border · #262a34 inner line · #ececf1 text · #dfe3ef label
+ *   #9da3b4 muted · #242832 action · #30384a / accent #e1e7ff primary
+ *   #48c774 ok · #f2c94c caution · #eb5757 error · #7e8fb4 focus
+ */
+
+/* ------------------------------------------------------------------ container */
+
+.sole-settings {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    color: #ececf1;
+}
+
+.sole-settings * {
+    box-sizing: border-box;
+}
+
+.sole-intro {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+}
+
+.sole-intro-text {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+}
+
+.sole-intro-text strong {
+    font-size: 0.95rem;
+    font-weight: 700;
+}
+
+.sole-intro-text small {
+    color: #9da3b4;
+    font-size: 0.8rem;
+    line-height: 1.35;
+}
+
+/* -------------------------------------------------------------------- section */
+
+.sole-section {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    border: 1px solid #303440;
+    border-radius: 8px;
+    background: #191b21;
+    padding: 12px;
+}
+
+.sole-section-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+}
+
+.sole-section-titles {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+}
+
+.sole-section-titles h5 {
+    margin: 0;
+    color: #ececf1;
+    font-size: 0.9rem;
+    font-weight: 700;
+}
+
+.sole-section-titles small {
+    color: #9da3b4;
+    font-size: 0.78rem;
+    line-height: 1.35;
+}
+
+.sole-section-actions {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 8px;
+}
+
+.sole-section-body {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+}
+
+/* ---------------------------------------------------------------------- steps */
+
+.sole-step {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    border: 1px solid #262a34;
+    border-radius: 8px;
+    background: #15171c;
+    padding: 12px;
+}
+
+.sole-step-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.sole-step-num {
+    display: inline-grid;
+    flex: 0 0 auto;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border: 1px solid #3a4050;
+    border-radius: 999px;
+    background: #20232c;
+    color: #c4cad8;
+    font-size: 0.72rem;
+    font-weight: 800;
+}
+
+.sole-step-head h6 {
+    min-width: 0;
+    margin: 0;
+    color: #ececf1;
+    font-size: 0.84rem;
+    font-weight: 700;
+}
+
+/* --------------------------------------------------------------------- fields */
+
+.sole-field {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+}
+
+.sole-field-wide {
+    grid-column: 1 / -1;
+}
+
+.sole-field-label {
+    color: #dfe3ef;
+    font-size: 0.76rem;
+    font-weight: 600;
+}
+
+.sole-field-help {
+    color: #9da3b4;
+    font-size: 0.74rem;
+    line-height: 1.35;
+}
+
+.sole-field input,
+.sole-field select,
+.sole-field textarea {
+    width: 100%;
+    min-width: 0;
+    border: 1px solid #303440;
+    border-radius: 6px;
+    background: #101218;
+    color: #ececf1;
+    font: inherit;
+    font-size: 0.82rem;
+    padding: 6px 8px;
+}
+
+.sole-field textarea {
+    resize: vertical;
+    line-height: 1.4;
+}
+
+.sole-field input:focus,
+.sole-field select:focus,
+.sole-field textarea:focus {
+    border-color: #7e8fb4;
+    outline: none;
+}
+
+.sole-field input:disabled,
+.sole-field select:disabled,
+.sole-field textarea:disabled {
+    opacity: 0.55;
+}
+
+.sole-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.78rem;
+}
+
+.sole-input-with-action,
+.sole-input-with-unit {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+}
+
+.sole-input-with-action input {
+    flex: 1 1 auto;
+}
+
+.sole-input-action {
+    flex: 0 0 auto;
+    border: 1px solid #303440;
+    border-radius: 6px;
+    background: #242832;
+    color: #dfe3ef;
+    cursor: pointer;
+    font-size: 0.74rem;
+    padding: 0 10px;
+}
+
+.sole-input-action:hover {
+    background: #2b303c;
+}
+
+.sole-unit {
+    display: inline-grid;
+    place-items: center;
+    flex: 0 0 auto;
+    border: 1px solid #262a34;
+    border-radius: 6px;
+    background: #171a22;
+    color: #9da3b4;
+    font-size: 0.72rem;
+    padding: 0 8px;
+}
+
+/* -------------------------------------------------------------------- buttons */
+
+.sole-button {
+    border: 1px solid #303440;
+    border-radius: 6px;
+    background: #242832;
+    color: #ececf1;
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    padding: 6px 12px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.sole-button:hover:not(:disabled) {
+    background: #2b303c;
+}
+
+.sole-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.sole-button-primary {
+    border-color: #30384a;
+    background: #30384a;
+    color: #e1e7ff;
+}
+
+.sole-button-primary:hover:not(:disabled) {
+    background: #3a4459;
+}
+
+.sole-button-danger {
+    border-color: #4a2a2e;
+    background: #3a2226;
+    color: #ffd9dd;
+}
+
+.sole-button-danger:hover:not(:disabled) {
+    background: #4a2a2e;
+}
+
+.sole-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.sole-link {
+    border: 0;
+    background: none;
+    color: #e1e7ff;
+    cursor: pointer;
+    font: inherit;
+    font-size: inherit;
+    padding: 0;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+/* --------------------------------------------------------------------- chips */
+
+.sole-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+    border: 1px solid #303440;
+    border-radius: 999px;
+    background: #171a22;
+    color: #dfe3ef;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 3px 9px;
+    white-space: nowrap;
+}
+
+.sole-chip-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: currentColor;
+}
+
+.sole-chip-ok {
+    border-color: #2b4a37;
+    color: #7fe0a5;
+}
+
+.sole-chip-warn {
+    border-color: #4a422a;
+    color: #f2c94c;
+}
+
+.sole-chip-error {
+    border-color: #4a2a2e;
+    color: #ff9aa5;
+}
+
+.sole-tone-ok {
+    color: #7fe0a5;
+}
+
+.sole-tone-warn {
+    color: #f2c94c;
+}
+
+.sole-tone-error {
+    color: #ff9aa5;
+}
+
+/* ------------------------------------------------------------------- metrics */
+
+.sole-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 8px;
+    min-width: 0;
+}
+
+.sole-metric {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    border: 1px solid #262a34;
+    border-radius: 6px;
+    background: #171a22;
+    padding: 7px 9px;
+}
+
+.sole-metric span {
+    color: #9da3b4;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.sole-metric strong {
+    color: #ececf1;
+    font-size: 0.8rem;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------- notices */
+
+.sole-note {
+    border: 1px solid #303440;
+    border-left: 3px solid #7e8fb4;
+    border-radius: 6px;
+    background: #171a22;
+    color: #c4cad8;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    padding: 8px 10px;
+}
+
+.sole-note-warn {
+    border-left-color: #f2c94c;
+}
+
+.sole-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    border: 1px solid #4a2a2e;
+    border-radius: 6px;
+    background: #22161a;
+    color: #ffd9dd;
+    font-size: 0.78rem;
+    line-height: 1.4;
+    padding: 8px 10px;
+}
+
+.sole-error-body {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+}
+
+.sole-error-body span {
+    color: #e6b4bb;
+}
+
+.sole-error-dismiss {
+    flex: 0 0 auto;
+    margin-left: auto;
+    border: 0;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+    font-size: 1rem;
+    line-height: 1;
+    padding: 0 2px;
+}
+
+.sole-muted {
+    color: #9da3b4;
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+
+.sole-muted code {
+    border: 1px solid #262a34;
+    border-radius: 4px;
+    background: #101218;
+    font-size: 0.72rem;
+    padding: 0 4px;
+}
+
+.sole-facts {
+    display: grid;
+    gap: 3px;
+    color: #9da3b4;
+    font-size: 0.74rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ progress */
+
+.sole-progress {
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+}
+
+.sole-progress-track {
+    overflow: hidden;
+    height: 6px;
+    border-radius: 999px;
+    background: #101218;
+}
+
+.sole-progress-track span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: #7e8fb4;
+    transition: width 0.2s ease;
+}
+
+.sole-progress-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    color: #9da3b4;
+    font-size: 0.72rem;
+}
+
+/* -------------------------------------------------------------- segmented choices */
+
+.sole-segmented {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+    border: 1px solid #262a34;
+    border-radius: 8px;
+    background: #101218;
+    padding: 3px;
+}
+
+.sole-segment {
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: #9da3b4;
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    padding: 5px 12px;
+}
+
+.sole-segment:hover {
+    color: #dfe3ef;
+}
+
+.sole-segment.is-active {
+    border-color: #30384a;
+    background: #30384a;
+    color: #e1e7ff;
+}
+
+.sole-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    color: #c4cad8;
+    cursor: pointer;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    min-width: 0;
+}
+
+.sole-check input {
+    flex: 0 0 auto;
+    margin-top: 2px;
+    accent-color: #7e8fb4;
+    width: 15px;
+    height: 15px;
+}
+
+.sole-check strong {
+    color: #ececf1;
+}

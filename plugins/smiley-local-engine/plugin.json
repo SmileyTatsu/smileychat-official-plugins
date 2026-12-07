@@ -1,0 +1,21 @@
+{
+    "id": "smiley-local-engine",
+    "name": "Smiley Local Engine",
+    "version": "0.1.0",
+    "description": "Runs embedding models for other plugins. Setup contacts third parties: it downloads the llama.cpp program from GitHub and an embedding model from Hugging Face, then runs that program on your computer (listening on 127.0.0.1 only). With the local source your text never leaves your device; with an API source it is sent to the endpoint you configure. Other plugins, such as Semantic Memory, use it through the \"embeddings\" capability.",
+    "main": "dist/index.js",
+    "serverMain": "dist/server.js",
+    "minAppVersion": "0.0.7",
+    "permissions": [
+        "storage",
+        "ui:settings",
+        "ui:styles",
+        "server:process"
+    ],
+    "provides": [
+        "embeddings@1"
+    ],
+    "apiVersion": 1,
+    "category": "tools",
+    "enabled": false
+}
